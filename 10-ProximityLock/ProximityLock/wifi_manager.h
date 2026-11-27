@@ -16,6 +16,14 @@ public:
     bool isAPActive() const { return _apActive; }
     uint32_t getAPShutdownRemainSec() const;
 
+    // Wi-Fi 冰封省电模式 (可选开关: 连续 3 分钟无访问自动关闭 Wi-Fi 射频极致降温)
+    bool isEcoSleepEnabled() const { return _ecoSleepEnabled; }
+    bool isEcoSleeping() const { return _ecoSleeping; }
+    uint32_t getEcoSleepRemainSec() const;
+    void setEcoSleepEnabled(bool enable);
+    void notifyActivity();
+    void wakeFromEcoSleep();
+
     String getSTAIP() const;
     String getAPIP() const;
     String getSSID() const { return _ssid; }
@@ -51,6 +59,15 @@ private:
     bool        _hasSavedBSSID;
     bool        _useFastConnect;
 
+    // 射频动态调功 (Auto-TPC) 与冰封休眠状态
+    bool         _ecoSleepEnabled;
+    bool         _ecoSleeping;
+    uint32_t     _lastActivityMs;
+    uint32_t     _lastTpcCheckMs;
+    wifi_power_t _currentTxPower;
+
+    void        applyRadioBaseConfig();
+    void        adjustDynamicTxPower(bool forceLog = false);
     void        startConnectSTA();
 };
 

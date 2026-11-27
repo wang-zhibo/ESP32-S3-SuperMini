@@ -116,6 +116,9 @@ class PhonePairServerCallbacks: public BLEServerCallbacks {
     void onDisconnect(BLEServer* pServer, ble_gap_conn_desc* desc) override {
         Tracker.onCompanionDisconnected(0);
     }
+    void onConnParamsUpdate(uint16_t conn_handle, uint16_t interval, uint16_t latency, uint16_t timeout, uint8_t status) override {
+        Tracker.onConnParamsUpdated(status, interval, latency, timeout);
+    }
 #else
     void onDisconnect(BLEServer* pServer, esp_ble_gatts_cb_param_t* param) override {
         uint16_t reason = param ? (uint16_t)param->disconnect.reason : 0;
@@ -176,6 +179,13 @@ void BLETracker::begin() {
     _bleName = String(nameBuf);
 
     BLEDevice::init(_bleName.c_str());
+
+    // 关键温控优化：覆盖 SDK 默认 +9dBm (峰值 ~130mA) 穿墙满功率，收敛至标准外设 0dBm (峰值 ~65mA)
+    // 近场测距读取的是对端手机发射信号，降低本机发射功率对测距精度零影响，且直接砍半蓝牙射频 PA 发热
+    BLEDevice::setPower(ESP_PWR_LVL_N0, ESP_BLE_PWR_TYPE_DEFAULT);
+    BLEDevice::setPower(ESP_PWR_LVL_N0, ESP_BLE_PWR_TYPE_ADV);
+    BLEDevice::setPower(ESP_PWR_LVL_N0, ESP_BLE_PWR_TYPE_SCAN);
+
 #if defined(CONFIG_BLUEDROID_ENABLED)
     BLEDevice::setCustomGapHandler(customGapHandler);
 #endif
@@ -296,8 +306,8 @@ void BLETracker::begin() {
     advData.addData(std::string(srv16Payload, 6));
 #endif
 
-    // 注入从机首选连接间隔范围 (45ms ~ 75ms，Apple/Android规范标准，降温省电且杜绝黑屏拒绝回连)
-    const char slaveItvlPayload[] = {0x05, 0x12, 0x24, 0x00, 0x3C, 0x00};
+    // 注入从机首选连接间隔范围 (75ms ~ 120ms，严格符合 Apple/Android 规范，大幅降低维持连接唤醒温升)
+    const char slaveItvlPayload[] = {0x05, 0x12, 0x3C, 0x00, 0x60, 0x00};
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 3)
     advData.addData((char*)slaveItvlPayload, 6);
 #else
@@ -314,8 +324,8 @@ void BLETracker::begin() {
     // 核心优化 3: 严格锁定苹果官方推荐的固定广播时序 152.5ms (0x00F4)
     pAdv->setMinInterval(0x00F4);   // 152.5 ms
     pAdv->setMaxInterval(0x00F4);   // 152.5 ms
-    pAdv->setMinPreferred(0x24);    // 45 ms (36 * 1.25ms)
-    pAdv->setMaxPreferred(0x3C);    // 75 ms (60 * 1.25ms)
+    pAdv->setMinPreferred(0x3C);    // 75 ms (60 * 1.25ms)
+    pAdv->setMaxPreferred(0x60);    // 120 ms (96 * 1.25ms)
     pAdv->setScanResponse(true);
 
     BLEDevice::startAdvertising();
@@ -681,6 +691,9 @@ void BLETracker::onCompanionConnected(uint16_t connId, const uint8_t* remoteBda)
     _isFastAdv = false;
     _connId = connId;
     memcpy(_connectedBda, remoteBda, 6);
+    if (connId <= 8) {
+        BLEDevice::setPower(ESP_PWR_LVL_N0, (esp_ble_power_type_t)connId);
+    }
 
     char buf[18];
     snprintf(buf, sizeof(buf), "%02x:%02x:%02x:%02x:%02x:%02x",
@@ -763,11 +776,11 @@ void BLETracker::onConnParamsUpdated(uint8_t status, uint16_t connInt, uint16_t 
 void BLETracker::applyCompanionConnParams() {
     if (!_isCompanionConnected) return;
 
-    // 一级首选参数 (Tier 0): 45~75ms, 潜伏 2 (有效周期 135~225ms), 超时 5.0s
-    // 二级兼容参数 (Tier 1): 30~60ms, 潜伏 1 (有效周期 60~120ms), 超时 5.0s (均 100% 符合 Apple ADG 铁律)
-    uint16_t minInt  = (_connParamRetryCount == 0) ? 36 : 24;
-    uint16_t maxInt  = (_connParamRetryCount == 0) ? 60 : 48;
-    uint16_t latency = (_connParamRetryCount == 0) ? 2  : 1;
+    // 一级深度温控参数 (Tier 0): 75~120ms, 潜伏 3 (有效周期 300~480ms), 超时 5.0s -> 射频唤醒减少 55%+
+    // 二级兼容回退参数 (Tier 1): 45~75ms, 潜伏 2 (有效周期 135~225ms), 超时 5.0s (均 100% 符合 Apple ADG 铁律)
+    uint16_t minInt  = (_connParamRetryCount == 0) ? 60 : 36;
+    uint16_t maxInt  = (_connParamRetryCount == 0) ? 96 : 60;
+    uint16_t latency = (_connParamRetryCount == 0) ? 3  : 2;
     uint16_t timeout = 500; // 5000ms
     _connParamRetryCount++;
 
@@ -887,7 +900,14 @@ void BLETracker::loop() {
         bool needAgileRssi = (now - _connectedAtMs < 8000) ||
                              (g_state == STATE_LEAVING) ||
                              (g_state == STATE_LOCKED && _lastRawRssi >= g_lockRSSI);
-        uint32_t rssiInterval = needAgileRssi ? 250 : 1000;
+        uint32_t rssiInterval = 1000;
+        if (needAgileRssi) {
+            rssiInterval = 250;   // 4Hz 敏捷高刷：刚重连 / 离开预警 / 锁屏靠近回座
+        } else if (g_state == STATE_PRESENT && _filter.get() >= (float)(g_lockRSSI + 8)) {
+            rssiInterval = 2000;  // 0.5Hz 恒温低功耗：在座且信号充裕，减少跨核 HCI 唤醒
+        } else if (g_state == STATE_PRESENT) {
+            rssiInterval = 500;   // 2Hz 临界观察：信号靠近锁屏边缘，提前加密监测
+        }
         if (now - _lastRssiReadMs >= rssiInterval) {
             _lastRssiReadMs = now;
             readConnectionRssi();
