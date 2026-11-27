@@ -151,10 +151,16 @@ void loop() {
     // 动态 CPU 调频策略：开机 240MHz 极速完成初始化与 Wi-Fi 握手，
     // 连接成功或启动 5 秒后平滑降频至 80MHz 节能档，功耗降低约 60%
     static bool s_cpuFrequencyLowered = false;
+    static uint32_t s_lastFreqGuardMs = 0;
     if (!s_cpuFrequencyLowered && (WiFiMgr.isConnected() || millis() >= 5000)) {
         s_cpuFrequencyLowered = true;
         setCpuFrequencyMhz(80);
-        Serial.printf("[系统] 启动就绪 (耗时 %lu ms)，CPU 调频至 80MHz 节能降温档.\n", millis());
+        Serial.printf("[系统] 启动就绪 (耗时 %lu ms)，CPU 调频至 %lu MHz 节能降温档.\n", millis(), (unsigned long)getCpuFrequencyMhz());
+    } else if (s_cpuFrequencyLowered && (millis() - s_lastFreqGuardMs >= 30000)) {
+        s_lastFreqGuardMs = millis();
+        if (getCpuFrequencyMhz() > 80) {
+            setCpuFrequencyMhz(80);
+        }
     }
 
     // 4. 硬件按键与裸板电容触控
@@ -585,7 +591,10 @@ void printStatus() {
         Serial.printf("网络连接状态 : 纯直连 AP 热点 [%s], 管理地址: http://192.168.4.1\n", 
                       WiFiMgr.getAPName().c_str());
     }
-    Serial.printf("主控芯片结温 : %.1f °C\n", temperatureRead());
+    Serial.printf("主控芯片结温 : %.1f °C (CPU: %lu MHz | BLE基带休眠: %s)\n",
+                  temperatureRead(),
+                  (unsigned long)getCpuFrequencyMhz(),
+                  Tracker.isBtModemSleepActive() ? "已激活" : "未激活");
     Serial.println("------------------------------------------------");
 }
 

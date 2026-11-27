@@ -154,6 +154,8 @@ void WebService::registerRoutes() {
         json += "\"uptime_sec\":" + String(now / 1000) + ",";
         json += "\"firmware_version\":\"" + String(FIRMWARE_VERSION) + "\",";
         json += "\"cpu_temp\":" + String(getCachedCpuTemp(), 1) + ",";
+        json += "\"cpu_mhz\":" + String(getCpuFrequencyMhz()) + ",";
+        json += "\"bt_modem_sleep\":" + String(Tracker.isBtModemSleepActive() ? "true" : "false") + ",";
         json += "\"free_heap_kb\":" + String(ESP.getFreeHeap() / 1024) + ",";
         json += "\"has_unlock_pwd\":" + String(g_unlockPassword.length() > 0 ? "true" : "false") + ",";
         json += "\"auto_unlock\":" + String(g_autoUnlockEnabled ? "true" : "false") + ",";

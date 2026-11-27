@@ -157,7 +157,7 @@
 ---
 
 ### 10. 【人走屏自锁】基于 RSSI 距离探测的“物理锁屏保镖”
-> ✅ **已落地完整工程**：[`10-ProximityLock`](./10-ProximityLock/README.md)（当前版本 `v2.8.4`，支持 PlatformIO & Arduino IDE 双环境）
+> ✅ **已落地完整工程**：[`10-ProximityLock`](./10-ProximityLock/README.md)（当前版本 `v2.8.5`，支持 PlatformIO & Arduino IDE 双环境）
 * **痛点**：在办公室起身上洗手间、倒咖啡，经常忘记按 `Win + L` 锁屏，屏幕代码和聊天记录容易被围观；频繁手动输密码又极其繁琐。
 * **硬件黑科技（Trick）**：
   * S3 插在电脑 USB 口，支持 **BLE HID 指针伴侣加密长连接**（完美兼容 iPhone / Apple Watch / Android 随机 MAC 防漂移与黑屏后台保活，且不吞手机软键盘）及固定 MAC 信标扫描；

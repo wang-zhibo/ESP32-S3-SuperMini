@@ -47,6 +47,7 @@ public:
     // 伴侣直连保活管理 (专为 iPhone / Apple Watch / 安卓手机与全功能手表打造)
     bool isCompanionConnected() const { return _isCompanionConnected; }
     bool hasBondedCompanion() const { return _hasBondedCompanion; }
+    bool isBtModemSleepActive() const { return _btModemSleepActive; }
     void onCompanionConnected(uint16_t connId, const uint8_t* remoteBda);
     void onCompanionDisconnected(uint16_t reason = 0);
     void onCompanionAuthComplete(bool success);
@@ -115,6 +116,7 @@ private:
     // 伴侣直连保活链路状态
     bool           _isCompanionConnected;
     bool           _hasBondedCompanion;
+    bool           _btModemSleepActive;
     bool           _isAdvertising;
     uint16_t       _connId;
     uint8_t        _connectedBda[6];

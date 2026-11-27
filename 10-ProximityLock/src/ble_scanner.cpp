@@ -1,9 +1,188 @@
 #include "ble_scanner.h"
 #include <WiFi.h>
 #include <esp_mac.h>
+#include <esp_bt.h>
 #include <algorithm>
 
-#if !defined(CONFIG_NIMBLE_ENABLED)
+#if defined(CONFIG_NIMBLE_ENABLED)
+#include <host/ble_store.h>
+#if defined(CONFIG_BT_CONTROLLER_ENABLED)
+#include <esp_nimble_hci.h>
+#include <esp_nimble_mem.h>
+#include <nimble/nimble_port.h>
+#include <nimble/nimble_port_freertos.h>
+
+// =========================================================================================
+// 核心底层温控补丁 (适配 Arduino Core 3.x NimBLE):
+// 官方预编译 sdkconfig.h 硬编码了 CONFIG_BT_CTRL_SLEEP_MODE_EFF = 0 (禁用蓝牙基带休眠)，
+// 导致蓝牙永久持有 2.4GHz 模拟射频 esp_phy_enable() 引用计数，使射频持续消耗 ~85mA 发热。
+// 此处接管 nimble_port_init 初始化流程，在启动控制器时注入 ESP_BT_SLEEP_MODE_1 与
+// 板载 40MHz 主晶振分频休眠时钟 (ESP_BT_SLEEP_CLOCK_MAIN_XTAL)，使空闲期真正关断射频 PHY！
+// =========================================================================================
+extern "C" {
+
+void os_mempool_module_init(void);
+void os_msys_init(void);
+void ble_transport_ll_init(void);
+void ble_transport_hs_init(void);
+void ble_transport_ll_deinit(void);
+
+struct ble_npl_ctx_t {
+    struct ble_npl_eventq eventq_dflt;
+    struct ble_npl_sem ble_hs_stop_sem;
+    struct ble_npl_event ble_hs_ev_stop;
+    struct ble_hs_stop_listener stop_listener;
+};
+
+static struct ble_npl_ctx_t *s_ble_npl_ctx = nullptr;
+static struct ble_npl_eventq s_eventq_shutdown_fallback;
+static bool s_ble_npl_deiniting = false;
+static bool s_nimble_bt_modem_sleep_ok = false;
+
+static int ble_npl_ensure_ctx(void) {
+    if (s_ble_npl_ctx) return 0;
+    if (s_ble_npl_deiniting) return BLE_HS_ESTALLED;
+    s_ble_npl_ctx = (struct ble_npl_ctx_t *)nimble_mem_calloc(1, sizeof(struct ble_npl_ctx_t));
+    return s_ble_npl_ctx ? 0 : BLE_HS_ENOMEM;
+}
+
+static void ble_hs_stop_cb(int status, void *arg) {
+    (void)status;
+    (void)arg;
+    if (s_ble_npl_ctx) {
+        ble_npl_sem_release(&s_ble_npl_ctx->ble_hs_stop_sem);
+    }
+}
+
+esp_err_t esp_nimble_init(void) {
+    s_ble_npl_deiniting = false;
+    if (ble_npl_ensure_ctx() != 0) {
+        return ESP_FAIL;
+    }
+    os_mempool_module_init();
+    npl_freertos_funcs_init();
+    npl_freertos_mempool_init();
+    if (esp_nimble_hci_init() != ESP_OK) {
+        return ESP_FAIL;
+    }
+    ble_npl_eventq_init(&s_ble_npl_ctx->eventq_dflt);
+    os_msys_init();
+    ble_transport_hs_init();
+    ble_transport_ll_init();
+    return ESP_OK;
+}
+
+esp_err_t esp_nimble_deinit(void) {
+    s_ble_npl_deiniting = true;
+    ble_transport_ll_deinit();
+    if (esp_nimble_hci_deinit() != ESP_OK) {
+        s_ble_npl_deiniting = false;
+        return ESP_FAIL;
+    }
+    if (s_ble_npl_ctx) {
+        ble_npl_eventq_deinit(&s_ble_npl_ctx->eventq_dflt);
+    }
+    ble_hs_deinit();
+    npl_freertos_funcs_deinit();
+    npl_freertos_mempool_deinit();
+    if (s_ble_npl_ctx) {
+        nimble_mem_free(s_ble_npl_ctx);
+        s_ble_npl_ctx = nullptr;
+    }
+    return ESP_OK;
+}
+
+esp_err_t nimble_port_init(void) {
+    s_ble_npl_deiniting = false;
+    esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
+    bt_cfg.sleep_mode = ESP_BT_SLEEP_MODE_1;
+    bt_cfg.sleep_clock = ESP_BT_SLEEP_CLOCK_MAIN_XTAL;
+
+    esp_err_t ret = esp_bt_controller_init(&bt_cfg);
+    if (ret != ESP_OK) {
+        esp_bt_controller_config_t fallback_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
+        ret = esp_bt_controller_init(&fallback_cfg);
+        if (ret != ESP_OK) return ret;
+        s_nimble_bt_modem_sleep_ok = false;
+    } else {
+        s_nimble_bt_modem_sleep_ok = true;
+    }
+
+    ret = esp_bt_controller_enable(ESP_BT_MODE_BLE);
+    if (ret != ESP_OK) {
+        esp_bt_controller_deinit();
+        s_nimble_bt_modem_sleep_ok = false;
+        return ret;
+    }
+
+    if (s_nimble_bt_modem_sleep_ok) {
+        s_nimble_bt_modem_sleep_ok = (esp_bt_sleep_enable() == ESP_OK);
+    }
+
+    ret = esp_nimble_init();
+    if (ret != ESP_OK) {
+        esp_bt_controller_disable();
+        esp_bt_controller_deinit();
+        s_nimble_bt_modem_sleep_ok = false;
+        return ret;
+    }
+    return ESP_OK;
+}
+
+esp_err_t nimble_port_deinit(void) {
+    esp_err_t ret = esp_nimble_deinit();
+    if (ret != ESP_OK) return ret;
+    ret = esp_bt_controller_disable();
+    if (ret != ESP_OK) return ret;
+    s_nimble_bt_modem_sleep_ok = false;
+    return esp_bt_controller_deinit();
+}
+
+int nimble_port_stop(void) {
+    if (!s_ble_npl_ctx) return BLE_HS_EINVAL;
+    ble_npl_error_t err = ble_npl_sem_init(&s_ble_npl_ctx->ble_hs_stop_sem, 0);
+    if (err != BLE_NPL_OK) return err;
+
+    int rc = ble_hs_stop(&s_ble_npl_ctx->stop_listener, ble_hs_stop_cb, nullptr);
+    if (rc != 0) {
+        ble_npl_sem_deinit(&s_ble_npl_ctx->ble_hs_stop_sem);
+        return rc;
+    }
+
+    ble_npl_sem_pend(&s_ble_npl_ctx->ble_hs_stop_sem, BLE_NPL_TIME_FOREVER);
+    ble_npl_event_init(&s_ble_npl_ctx->ble_hs_ev_stop, nullptr, nullptr);
+    ble_npl_eventq_put(&s_ble_npl_ctx->eventq_dflt, &s_ble_npl_ctx->ble_hs_ev_stop);
+    ble_npl_sem_pend(&s_ble_npl_ctx->ble_hs_stop_sem, BLE_NPL_TIME_FOREVER);
+    ble_npl_sem_deinit(&s_ble_npl_ctx->ble_hs_stop_sem);
+    return BLE_NPL_OK;
+}
+
+void IRAM_ATTR nimble_port_run(void) {
+    if (!s_ble_npl_ctx) return;
+    while (true) {
+        struct ble_npl_event *ev = ble_npl_eventq_get(&s_ble_npl_ctx->eventq_dflt, BLE_NPL_TIME_FOREVER);
+        if (ev) {
+            ble_npl_event_run(ev);
+            if (ev == &s_ble_npl_ctx->ble_hs_ev_stop) {
+                ble_npl_sem_release(&s_ble_npl_ctx->ble_hs_stop_sem);
+                break;
+            }
+        }
+    }
+}
+
+struct ble_npl_eventq * IRAM_ATTR nimble_port_get_dflt_eventq(void) {
+    if (!s_ble_npl_ctx) {
+        if (s_ble_npl_deiniting || ble_npl_ensure_ctx() != 0) {
+            return &s_eventq_shutdown_fallback;
+        }
+    }
+    return &s_ble_npl_ctx->eventq_dflt;
+}
+
+} // extern "C"
+#endif
+#else
 #include <esp_gatts_api.h>
 #endif
 
@@ -61,6 +240,11 @@ class CompanionSecurityCallbacks : public BLESecurityCallbacks {
         } else {
             Serial.printf("\n⚠️ [BLE伴侣] 伴侣配对状态码: 0x%x\n", status);
             Tracker.onCompanionAuthComplete(false);
+            // 密钥失配自愈 (如切换 Bluedroid/NimBLE 协议栈或手机侧忽略了设备)：清理本地旧 Bond 记录
+            if (status == 0x0d || status == 0x06 || status == 0x206) {
+                ble_store_clear();
+                Serial.println("   • [密钥自愈] 检测到旧配对密钥不匹配，已清空 ESP32 本地旧密钥；请在手机蓝牙设置中点一次【忽略此设备】重新配对即可恢复加密!");
+            }
         }
     }
 #endif
@@ -138,6 +322,7 @@ BLETracker::BLETracker()
       _lastRawRssi(-999),
       _isCompanionConnected(false),
       _hasBondedCompanion(false),
+      _btModemSleepActive(false),
       _isAdvertising(false),
       _connId(0),
       _lastRssiReadMs(0),
@@ -178,7 +363,29 @@ void BLETracker::begin() {
     snprintf(nameBuf, sizeof(nameBuf), "ProximityLock-%02X%02X", btMac[4], btMac[5]);
     _bleName = String(nameBuf);
 
+#if defined(CONFIG_BLUEDROID_ENABLED)
+    // 核心底层温控突破 (适配 PlatformIO / Bluedroid):
+    // 赶在 BLEDevice::init() 调用 btStart() 之前，使用 ESP_BT_SLEEP_MODE_1 与 40MHz 主晶振休眠时钟预初始化控制器，
+    // 解除官方预编译库默认 SLEEP_MODE_NONE 对 2.4GHz 模拟射频 PHY 的永久通电锁死！
+    if (esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_IDLE) {
+        esp_bt_controller_config_t btCfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
+        btCfg.sleep_mode = ESP_BT_SLEEP_MODE_1;
+        btCfg.sleep_clock = ESP_BT_SLEEP_CLOCK_MAIN_XTAL;
+        if (esp_bt_controller_init(&btCfg) == ESP_OK) {
+            if (esp_bt_controller_enable(ESP_BT_MODE_BLE) == ESP_OK) {
+                _btModemSleepActive = (esp_bt_sleep_enable() == ESP_OK);
+            }
+        }
+    }
+#endif
+
     BLEDevice::init(_bleName.c_str());
+
+#if defined(CONFIG_NIMBLE_ENABLED) && defined(CONFIG_BT_CONTROLLER_ENABLED)
+    _btModemSleepActive = s_nimble_bt_modem_sleep_ok;
+#endif
+    Serial.printf("[BLE温控] 蓝牙基带 Modem-Sleep 状态: %s\n",
+                  _btModemSleepActive ? "🟢 已激活 (40MHz XTAL 休眠时钟，空闲期自动关断 2.4GHz 射频 PHY)" : "⚪ 未激活");
 
     // 关键温控优化：覆盖 SDK 默认 +9dBm (峰值 ~130mA) 穿墙满功率，收敛至标准外设 0dBm (峰值 ~65mA)
     // 近场测距读取的是对端手机发射信号，降低本机发射功率对测距精度零影响，且直接砍半蓝牙射频 PA 发热
@@ -373,6 +580,8 @@ void BLETracker::clearBond() {
             free(dev_list);
         }
     }
+#elif defined(CONFIG_NIMBLE_ENABLED)
+    ble_store_clear();
 #endif
     if (_pServer) {
         _pServer->startAdvertising();
