@@ -6,7 +6,6 @@ WiFiManager WiFiMgr;
 
 static const IPAddress apIP(192, 168, 4, 1);
 static const IPAddress netMsk(255, 255, 255, 0);
-static const uint32_t  WIFI_ECO_IDLE_TIMEOUT_MS = 180000; // 3 分钟无访问自动进入冰封休眠
 
 WiFiManager::WiFiManager()
     : _apActive(false),
@@ -19,58 +18,8 @@ WiFiManager::WiFiManager()
       _nextRetryMs(0),
       _savedChannel(0),
       _hasSavedBSSID(false),
-      _useFastConnect(false),
-      _ecoSleepEnabled(false),
-      _ecoSleeping(false),
-      _lastActivityMs(0),
-      _lastTpcCheckMs(0),
-      _currentTxPower(WIFI_POWER_19_5dBm) {
+      _useFastConnect(false) {
     memset(_savedBSSID, 0, sizeof(_savedBSSID));
-}
-
-void WiFiManager::applyRadioBaseConfig() {
-    // 必须在 WiFi.mode() 初始化驱动后调用才真正生效：
-    // 1. 配置中国区国家码 (CN)，开放信道 1~13
-    wifi_country_t country = {
-        .cc = "CN",
-        .schan = 1,
-        .nchan = 13,
-        .max_tx_power = 20,
-        .policy = WIFI_COUNTRY_POLICY_AUTO
-    };
-    esp_wifi_set_country(&country);
-
-    // 2. 关键基带降温：锁定 20MHz 窄带模式 (HT20)，避免默认 HT40 翻倍消耗模拟 ADC/DAC 基带电流，同时提升 +3dB 抗干扰信噪比
-    if ((WiFi.getMode() & WIFI_MODE_STA) != 0) {
-        esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
-    }
-}
-
-void WiFiManager::adjustDynamicTxPower(bool forceLog) {
-    if (!isConnected() || _apActive) return;
-
-    int rssi = WiFi.RSSI();
-    wifi_power_t targetPower = WIFI_POWER_11dBm;
-    const char* levelDesc = "中距均衡档 (11dBm)";
-
-    if (rssi > -60) {
-        targetPower = WIFI_POWER_8_5dBm;   // 强信号近场 (~7mW, 较 13dBm 发射功耗骤降 65%)
-        levelDesc = "近场低温档 (8.5dBm)";
-    } else if (rssi > -72) {
-        targetPower = WIFI_POWER_11dBm;    // 中等信号 (~12mW)
-        levelDesc = "中距均衡档 (11dBm)";
-    } else {
-        targetPower = WIFI_POWER_15dBm;    // 弱信号穿墙保稳 (~31mW)
-        levelDesc = "穿墙增强档 (15dBm)";
-    }
-
-    if (forceLog || targetPower != _currentTxPower) {
-        _currentTxPower = targetPower;
-        WiFi.setTxPower(targetPower);
-        if (forceLog) {
-            Serial.printf("   • [Auto-TPC] 根据路由器信号 (%d dBm) 自动设定发射功率: %s\n", rssi, levelDesc);
-        }
-    }
 }
 
 void WiFiManager::begin() {
@@ -80,9 +29,6 @@ void WiFiManager::begin() {
     _savedChannel = _prefs.getInt("sta_chan", 0);
     size_t bssidLen = _prefs.getBytes("sta_bssid", _savedBSSID, 6);
     _hasSavedBSSID = (bssidLen == 6);
-    _ecoSleepEnabled = _prefs.getBool("eco_sleep", false);
-    _ecoSleeping = false;
-    _lastActivityMs = millis();
 
     // 核心优化：直接通过 ESP-IDF 硬件层读取芯片物理 MAC
     uint8_t mac[6] = {0};
@@ -93,6 +39,16 @@ void WiFiManager::begin() {
     snprintf(buf, sizeof(buf), "proximitylock-%02x%02x", mac[4], mac[5]);
     _mdnsName = String(buf);
 
+    // 配置中国区国家码 (CN)，开放信道 1~13，完美支持工作在 12/13 高信道的双频合一/现代路由器
+    wifi_country_t country = {
+        .cc = "CN",
+        .schan = 1,
+        .nchan = 13,
+        .max_tx_power = 20,
+        .policy = WIFI_COUNTRY_POLICY_AUTO
+    };
+    esp_wifi_set_country(&country);
+
     WiFi.setAutoReconnect(true);
 
     // 关键架构优化：智能区分「配网模式」与「常态开机直连模式」
@@ -100,7 +56,6 @@ void WiFiManager::begin() {
     // 若未配置 Wi-Fi：直接启动板载 AP 热点供用户首次免输配网
     if (_ssid.length() > 0) {
         WiFi.mode(WIFI_STA);
-        applyRadioBaseConfig();
         _apActive = false;
         startConnectSTA();
     } else {
@@ -111,10 +66,8 @@ void WiFiManager::begin() {
 
 void WiFiManager::startConnectSTA() {
     _nextRetryMs = 0;
-    _ecoSleeping = false;
     // 关键提速：连接建立期间禁用休眠，发射功率拉满，确保握手包与 ACK 100% 准时往返
     WiFi.setSleep(WIFI_PS_NONE);
-    _currentTxPower = WIFI_POWER_19_5dBm;
     WiFi.setTxPower(WIFI_POWER_19_5dBm);
 
     if (_savedChannel >= 1 && _savedChannel <= 13 && _hasSavedBSSID) {
@@ -169,16 +122,14 @@ void WiFiManager::loop() {
                     }
                 }
 
-                // 连接建立后开启 Minimum Modem-Sleep (保障局域网 ARP 广播 100% 响应)，并按信号强度动态收敛发射功率 (Auto-TPC)
+                // 连接建立后开启轻度 Modem-Sleep，并降低发射功率至 13dBm，兼顾通信并降温
                 WiFi.setSleep(WIFI_PS_MIN_MODEM);
-                _lastActivityMs = now;
-                _lastTpcCheckMs = now;
+                WiFi.setTxPower(WIFI_POWER_13dBm);
 
                 Serial.printf("\n🎉 [WiFi] 成功连接路由器 Wi-Fi: %s! (耗时: %lu ms%s)\n",
                               _ssid.c_str(), connDuration, _useFastConnect ? " [Fast-Connect 极速直连]" : "");
                 Serial.printf("   • 内网访问地址: http://%s\n", WiFi.localIP().toString().c_str());
-                Serial.printf("   • 信号强度: %d dBm (信道 %d, HT20 窄带节能)\n", WiFi.RSSI(), currentChan);
-                adjustDynamicTxPower(true);
+                Serial.printf("   • 信号强度: %d dBm (信道 %d)\n", WiFi.RSSI(), currentChan);
                 if (_apActive) {
                     Serial.println("   • 提示: 路由器稳定连接 30 秒后将自动关闭 AP 热点以节省能耗与降温。\n");
                 }
@@ -242,26 +193,8 @@ void WiFiManager::loop() {
             }
         }
 
-        // 常态连接期间：每 60 秒执行一次 Auto-TPC 动态功率微调；若开启了冰封省电模式且闲置满 3 分钟则关闭 Wi-Fi 射频
-        if (!_ecoSleeping && isConnected() && !_apActive) {
-            if (now - _lastTpcCheckMs >= 60000) {
-                _lastTpcCheckMs = now;
-                adjustDynamicTxPower(false);
-            }
-            if (_ecoSleepEnabled && (now - _lastActivityMs >= WIFI_ECO_IDLE_TIMEOUT_MS)) {
-                _ecoSleeping = true;
-                _staWasConnected = false; // 标记为主动休眠，避免触发下方的断网唤醒 AP 保护
-                _connecting = false;
-                MDNS.end();
-                WiFi.disconnect(true);
-                WiFi.mode(WIFI_OFF);
-                _currentTxPower = WIFI_POWER_19_5dBm;
-                Serial.println("\n❄️ [WiFi冰封] 连续 3 分钟无网页访问，已彻底关闭 Wi-Fi 射频进入极致低温守护态! (短按 BOOT 键或发 'wifi on' 可 0.6s 秒醒)");
-            }
-        }
-
-        if (!_ecoSleeping && !isConnected()) {
-            // 如果 Wi-Fi 意外连接中断，且 AP 处于关闭状态，自动重新唤醒 AP，防止用户失联
+        if (!isConnected()) {
+            // 如果 Wi-Fi 连接中断，且 AP 处于关闭状态，自动重新唤醒 AP，防止用户失联
             if (_staWasConnected) {
                 _staWasConnected = false;
                 Serial.println("\n⚠️ [WiFi] 路由器 Wi-Fi 连通中断，正在重新唤醒 AP 热点以供排查恢复...");
@@ -315,32 +248,26 @@ void WiFiManager::disableAP() {
     if (!_apActive) return;
     _dnsServer.stop();
     WiFi.softAPdisconnect(true);
-    _apActive = false;
-    _apNoClientStartMs = 0;
-    _staConnectedMs = 0;
     if (isConnected()) {
         WiFi.mode(WIFI_STA);
-        applyRadioBaseConfig();
         WiFi.setSleep(WIFI_PS_MIN_MODEM);
-        adjustDynamicTxPower(false);
+        WiFi.setTxPower(WIFI_POWER_13dBm);
     } else {
         WiFi.mode(WIFI_OFF);
     }
+    _apActive = false;
+    _apNoClientStartMs = 0;
+    _staConnectedMs = 0;
     Serial.println("[WiFi] 板载 AP 热点已关闭 (已彻底关闭 AP 射频，大幅降低发热与干扰).");
 }
 
 void WiFiManager::enableAP() {
     if (_apActive) return;
-    _ecoSleeping = false;
-    _lastActivityMs = millis();
     if (isConnected()) {
         WiFi.mode(WIFI_AP_STA);
     } else {
         WiFi.mode(WIFI_AP);
     }
-    applyRadioBaseConfig();
-    _currentTxPower = WIFI_POWER_13dBm;
-    WiFi.setTxPower(WIFI_POWER_13dBm);
     WiFi.softAPConfig(apIP, apIP, netMsk);
     WiFi.softAP(_apName.c_str(), NULL, 1, 0, 4);
     _dnsServer.start(53, "*", apIP);
@@ -364,50 +291,9 @@ void WiFiManager::saveWiFiConfig(const String& ssid, const String& pass) {
     memset(_savedBSSID, 0, sizeof(_savedBSSID));
 
     Serial.printf("[WiFi] 写入新 Wi-Fi 凭证: %s, 正在发起连接...\n", _ssid.c_str());
-    _ecoSleeping = false;
-    _lastActivityMs = millis();
     _nextRetryMs = 0; // 重置退避计时器
     WiFi.disconnect();
-    if ((WiFi.getMode() & WIFI_MODE_STA) == 0) {
-        WiFi.mode(_apActive ? WIFI_AP_STA : WIFI_STA);
-        applyRadioBaseConfig();
-    }
     startConnectSTA();
-}
-
-uint32_t WiFiManager::getEcoSleepRemainSec() const {
-    if (!_ecoSleepEnabled || _ecoSleeping || !isConnected() || _apActive) return 0;
-    uint32_t elapsed = millis() - _lastActivityMs;
-    if (elapsed >= WIFI_ECO_IDLE_TIMEOUT_MS) return 0;
-    return (WIFI_ECO_IDLE_TIMEOUT_MS - elapsed) / 1000;
-}
-
-void WiFiManager::setEcoSleepEnabled(bool enable) {
-    _ecoSleepEnabled = enable;
-    _prefs.putBool("eco_sleep", enable);
-    _lastActivityMs = millis();
-    if (!enable && _ecoSleeping) {
-        wakeFromEcoSleep();
-    }
-    Serial.printf("[WiFi] 冰封省电模式已%s.\n", enable ? "开启 (闲置 3 分钟自动关闭 Wi-Fi 射频)" : "关闭 (保持 24 小时局域网常驻在线)");
-}
-
-void WiFiManager::notifyActivity() {
-    _lastActivityMs = millis();
-}
-
-void WiFiManager::wakeFromEcoSleep() {
-    _lastActivityMs = millis();
-    if (!_ecoSleeping && isConnected()) return;
-    _ecoSleeping = false;
-    if (_ssid.length() > 0) {
-        Serial.println("[WiFi] 正在唤醒 Wi-Fi 射频并执行 Fast-Connect 秒级重连...");
-        WiFi.mode(WIFI_STA);
-        applyRadioBaseConfig();
-        startConnectSTA();
-    } else {
-        enableAP();
-    }
 }
 
 void WiFiManager::resetWiFiConfig() {

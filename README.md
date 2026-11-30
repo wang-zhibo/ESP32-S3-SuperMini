@@ -157,17 +157,15 @@
 ---
 
 ### 10. 【人走屏自锁】基于 RSSI 距离探测的“物理锁屏保镖”
-> ✅ **已落地完整工程**：[`10-ProximityLock`](./10-ProximityLock/README.md)（当前版本 `v2.8.5`，支持 PlatformIO & Arduino IDE 双环境）
 * **痛点**：在办公室起身上洗手间、倒咖啡，经常忘记按 `Win + L` 锁屏，屏幕代码和聊天记录容易被围观；频繁手动输密码又极其繁琐。
 * **硬件黑科技（Trick）**：
-  * S3 插在电脑 USB 口，支持 **BLE HID 指针伴侣加密长连接**（完美兼容 iPhone / Apple Watch / Android 随机 MAC 防漂移与黑屏后台保活，且不吞手机软键盘）及固定 MAC 信标扫描；
+  * S3 插在电脑 USB 口，在后台以 BLE 混杂模式持续扫描你佩戴的 **Apple Watch、小米手环或智能手机** 的蓝牙广播信号强弱（RSSI）；
   * **物理级距离状态机**：
-    * 当你离开工位超过设定距离（滤波 RSSI 低于锁屏阈值并持续超时），自动向电脑注入物理快捷键（Win: `Win + L` / Mac: `Cmd + Ctrl + Q` / Linux: `Ctrl + Alt + L`）秒锁屏幕；
-    * 当你回到工位（信号回升越过迟滞阈值），自动唤醒点亮屏幕或一键输入密码解锁；
-  * **极速连网与全栈深度温控**：支持 Wi-Fi 信道缓存秒连（Fast-Connect）、内置 17KB Gzip Web 控制台与无线 OTA，搭载 BLE `0 dBm` 限幅、三级变频采样、Wi-Fi `HT20` 窄带动态调功（Auto-TPC）及可选「❄️ 闲置 3 分钟自动关 Wi-Fi 冰封模式」。
+    * 当你离开工位超过 2 米（信号衰减至阈值），S3 在 2 秒内自动向电脑发送物理按键 `Win + L`（Mac 发送 `Cmd + Ctrl + Q`）秒锁屏幕；
+    * 当你端着水杯回到工位（信号骤增），自动唤醒屏幕。
 * **反差感噱头**：
   > *“彻底告别忘记锁屏的尴尬，离开工位 2 米电脑秒锁，比苹果生态还丝滑。”*
-* **技术栈**：BLE HID Companion + Scanner, 自适应 RSSI 滤波, TinyUSB Composite Keyboard, Gzip WebUI & OTA（详见 [项目完整文档](./10-ProximityLock/README.md)）.
+* **技术栈**：ESP-IDF BLE Scanner, Kalman Filter（RSSI 距离滤波）, TinyUSB Keyboard.
 
 ---
 
@@ -212,7 +210,7 @@
 | **07** | **NanoKVM** | 运维与救急 | 原生 USB HID/MSC + 局域网 Web | PiKVM / IP-KVM (300~600元) | 15 元 |
 | **08** | **ESP-Titan** | 游戏外设黑客 | BLE 主机 + 原生 USB 模拟手柄 | 八位堂/Cronus (150~400元) | 15 元 |
 | **09** | **WebSwissTool**| 开发者利器 | WebUSB / WebSerial + 触控切模式 | 独立 JTAG/逻辑分析仪 | 15 元 |
-| **10** | **[ProximityLock](./10-ProximityLock/README.md)**| 办公隐私保镖 | BLE 伴侣直连 + 物理键鼠注入 | 商业距离感应器 | 15 元 |
+| **10** | **ProximityLock**| 办公隐私保镖 | BLE RSSI 滤波 + 物理键鼠注入 | 商业距离感应器 | 15 元 |
 | **11** | **ESP-Cisterna** | 应急灾难通信 | ESP-NOW LR 模式 (1km 穿透) | Meshtastic LoRa (150元) | 15 元 |
 | **12** | **AirDial** | 奇趣人机交互 | 14 路裸铜电容引脚滑条算法 | 客制化旋钮小键盘 (100元) | 15 元 |
 

@@ -45,8 +45,8 @@ def process_directory(dir_path):
     minified_bytes = minified_html.encode("utf-8")
     minified_size = len(minified_bytes)
     
-    # Gzip level 9 (固定 mtime=0 确保跨目录生成字节 100% 一致)
-    gz_data = gzip.compress(minified_bytes, compresslevel=9, mtime=0)
+    # Gzip level 9
+    gz_data = gzip.compress(minified_bytes, compresslevel=9)
     gz_size = len(gz_data)
     ratio = (1.0 - (gz_size / raw_size)) * 100.0
     

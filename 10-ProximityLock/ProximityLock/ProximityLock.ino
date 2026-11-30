@@ -149,18 +149,12 @@ void loop() {
     WebServ.loop();
 
     // 动态 CPU 调频策略：开机 240MHz 极速完成初始化与 Wi-Fi 握手，
-    // 连接成功或启动 5 秒后平滑降频至 80MHz 节能档，功耗降低约 60%
+    // 连接成功或启动 10 秒后平滑降频至 80MHz 节能档，功耗降低约 60%
     static bool s_cpuFrequencyLowered = false;
-    static uint32_t s_lastFreqGuardMs = 0;
-    if (!s_cpuFrequencyLowered && (WiFiMgr.isConnected() || millis() >= 5000)) {
+    if (!s_cpuFrequencyLowered && (WiFiMgr.isConnected() || millis() >= 10000)) {
         s_cpuFrequencyLowered = true;
         setCpuFrequencyMhz(80);
-        Serial.printf("[系统] 启动就绪 (耗时 %lu ms)，CPU 调频至 %lu MHz 节能降温档.\n", millis(), (unsigned long)getCpuFrequencyMhz());
-    } else if (s_cpuFrequencyLowered && (millis() - s_lastFreqGuardMs >= 30000)) {
-        s_lastFreqGuardMs = millis();
-        if (getCpuFrequencyMhz() > 80) {
-            setCpuFrequencyMhz(80);
-        }
+        Serial.printf("[系统] 启动就绪 (耗时 %lu ms)，CPU 调频至 80MHz 节能降温档.\n", millis());
     }
 
     // 4. 硬件按键与裸板电容触控
@@ -298,13 +292,9 @@ void loop() {
                       Tracker.getLastSeenElapsed());
     }
 
-    // 7. 板载 LED 视觉反馈与自适应低功耗节拍休眠
+    // 7. 板载 LED 视觉反馈
     updateLedFeedback();
-    bool needFastLoop = g_bootPressed ||
-                        (g_state == STATE_PAIRING) ||
-                        (g_state == STATE_LEAVING) ||
-                        (g_state == STATE_PRESENT && (millis() % 3000 < 90));
-    delay(needFastLoop ? 20 : 40); // 稳态 25Hz 深度让出 CPU 进入 waiti 休眠，事件期自动切回 50Hz 高敏响应
+    delay(25); // 40Hz 适度降频巡检，按键消抖依然敏捷，但大幅跃升 FreeRTOS CPU 空闲休眠率
 }
 
 // ==========================================
@@ -327,18 +317,9 @@ void handleBootButton() {
             Tracker.startPairing(8000);
             g_state = STATE_PAIRING;
         } else if (duration > 50) {
-            if (WiFiMgr.isEcoSleeping()) {
-                Serial.println("\n[按键] 短按触发：正在从冰封休眠极速唤醒 Wi-Fi...");
-                WiFiMgr.wakeFromEcoSleep();
-                for (int i = 0; i < 2; i++) {
-                    digitalWrite(PIN_LED, HIGH); delay(60);
-                    digitalWrite(PIN_LED, LOW); delay(60);
-                }
-            } else {
-                // 短按：立即手动测试执行一次锁屏
-                Serial.println("\n[按键] 短按触发：立即执行手动锁屏测试!");
-                Locker.lock(g_osMode);
-            }
+            // 短按：立即手动测试执行一次锁屏
+            Serial.println("\n[按键] 短按触发：立即执行手动锁屏测试!");
+            Locker.lock(g_osMode);
         }
     }
 }
@@ -528,16 +509,8 @@ void handleSerialCLI() {
         g_monitorEnabled = (arg == "on" || arg == "1");
         Serial.printf("实时信号监控图表: %s\n", g_monitorEnabled ? "已开启" : "已关闭");
     } else if (cmd == "wifi") {
-        String lowerArg = arg;
-        lowerArg.toLowerCase();
-        if (lowerArg == "clear" || lowerArg == "reset") {
+        if (arg == "clear" || arg == "reset") {
             WiFiMgr.resetWiFiConfig();
-        } else if (lowerArg == "on" || lowerArg == "wake") {
-            WiFiMgr.wakeFromEcoSleep();
-        } else if (lowerArg == "eco on" || lowerArg == "eco 1") {
-            WiFiMgr.setEcoSleepEnabled(true);
-        } else if (lowerArg == "eco off" || lowerArg == "eco 0") {
-            WiFiMgr.setEcoSleepEnabled(false);
         } else {
             int sp = arg.indexOf(' ');
             if (sp != -1) {
@@ -549,7 +522,7 @@ void handleSerialCLI() {
             } else if (arg.length() > 0) {
                 WiFiMgr.saveWiFiConfig(arg, "");
             } else {
-                Serial.println("用法: wifi <SSID> <密码> | wifi on | wifi eco <on|off> | wifi clear");
+                Serial.println("用法: wifi <SSID> <密码> | wifi clear");
             }
         }
     } else if (cmd == "auth") {
@@ -581,20 +554,13 @@ void printStatus() {
     Serial.printf("距离判定阈值 : 离开 <= %d dBm | 回位 >= %d dBm\n", g_lockRSSI, g_unlockRSSI);
     Serial.printf("锁屏超时判定 : %lu 毫秒\n", g_leaveTimeoutMs);
     
-    if (WiFiMgr.isEcoSleeping()) {
-        Serial.println("网络连接状态 : ❄️ Wi-Fi 冰封休眠中 (射频已关，短按 BOOT 键或输入 'wifi on' 秒醒)");
-    } else if (WiFiMgr.isConnected()) {
-        Serial.printf("网络连接状态 : 已连接 WiFi [%s], IP: http://%s (冰封省电: %s)\n", 
-                      WiFiMgr.getSSID().c_str(), WiFiMgr.getSTAIP().c_str(),
-                      WiFiMgr.isEcoSleepEnabled() ? "开启" : "关闭");
+    if (WiFiMgr.isConnected()) {
+        Serial.printf("网络连接状态 : 已连接 WiFi [%s], IP: http://%s\n", 
+                      WiFiMgr.getSSID().c_str(), WiFiMgr.getSTAIP().c_str());
     } else {
         Serial.printf("网络连接状态 : 纯直连 AP 热点 [%s], 管理地址: http://192.168.4.1\n", 
                       WiFiMgr.getAPName().c_str());
     }
-    Serial.printf("主控芯片结温 : %.1f °C (CPU: %lu MHz | BLE基带休眠: %s)\n",
-                  temperatureRead(),
-                  (unsigned long)getCpuFrequencyMhz(),
-                  Tracker.isBtModemSleepActive() ? "已激活" : "未激活");
     Serial.println("------------------------------------------------");
 }
 
@@ -613,8 +579,6 @@ void printHelp() {
     Serial.println("  wake             : 立即测试一次屏幕唤醒");
     Serial.println("  unlock           : 立即测试一次开屏解锁与密码输入");
     Serial.println("  wifi <SSID> <密码>: 串口直接配置路由器 Wi-Fi 并连接");
-    Serial.println("  wifi eco <on|off>: 开启/关闭闲置 3 分钟自动关 Wi-Fi 冰封降温");
-    Serial.println("  wifi on          : 从冰封休眠立即唤醒 Wi-Fi");
     Serial.println("  auth reset       : 重置 Web 后台账号密码为默认 (admin / admin)");
     Serial.println("  monitor <on|off> : 开启/关闭控制台 ASCII 实时信号柱状图");
     Serial.println("-----------------------------------");

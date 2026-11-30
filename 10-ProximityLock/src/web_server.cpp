@@ -64,23 +64,10 @@ bool WebService::checkAuth() {
 }
 
 static void sendJsonHeaders(WebServer& server) {
-    WiFiMgr.notifyActivity();
     server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
     server.sendHeader("Pragma", "no-cache");
     server.sendHeader("Expires", "0");
     server.sendHeader("Access-Control-Allow-Origin", "*");
-}
-
-// 片内温度传感器 3 秒低频缓存，避免高频请求反复启停 SAR ADC 传感器带来额外热量与抖动
-static float getCachedCpuTemp() {
-    static float s_lastTemp = 0.0f;
-    static uint32_t s_lastReadMs = 0;
-    uint32_t now = millis();
-    if (s_lastReadMs == 0 || (now - s_lastReadMs >= 3000)) {
-        s_lastReadMs = now;
-        s_lastTemp = temperatureRead();
-    }
-    return s_lastTemp;
 }
 
 void WebService::begin() {
@@ -93,7 +80,6 @@ void WebService::begin() {
 }
 
 void WebService::loop() {
-    if (WiFiMgr.isEcoSleeping()) return;
     _server.handleClient();
 }
 
@@ -153,9 +139,7 @@ void WebService::registerRoutes() {
         json += "\"pause_remain_sec\":" + String(pauseRemainSec) + ",";
         json += "\"uptime_sec\":" + String(now / 1000) + ",";
         json += "\"firmware_version\":\"" + String(FIRMWARE_VERSION) + "\",";
-        json += "\"cpu_temp\":" + String(getCachedCpuTemp(), 1) + ",";
-        json += "\"cpu_mhz\":" + String(getCpuFrequencyMhz()) + ",";
-        json += "\"bt_modem_sleep\":" + String(Tracker.isBtModemSleepActive() ? "true" : "false") + ",";
+        json += "\"cpu_temp\":" + String(temperatureRead(), 1) + ",";
         json += "\"free_heap_kb\":" + String(ESP.getFreeHeap() / 1024) + ",";
         json += "\"has_unlock_pwd\":" + String(g_unlockPassword.length() > 0 ? "true" : "false") + ",";
         json += "\"auto_unlock\":" + String(g_autoUnlockEnabled ? "true" : "false") + ",";
@@ -180,10 +164,7 @@ void WebService::registerRoutes() {
         json += "\"ap_name\":\"" + WiFiMgr.getAPName() + "\",";
         json += "\"mdns\":\"" + WiFiMgr.getMDNSName() + ".local\",";
         json += "\"ap_active\":" + String(WiFiMgr.isAPActive() ? "true" : "false") + ",";
-        json += "\"ap_remain_sec\":" + String(WiFiMgr.getAPShutdownRemainSec()) + ",";
-        json += "\"eco_enabled\":" + String(WiFiMgr.isEcoSleepEnabled() ? "true" : "false") + ",";
-        json += "\"eco_sleeping\":" + String(WiFiMgr.isEcoSleeping() ? "true" : "false") + ",";
-        json += "\"eco_remain_sec\":" + String(WiFiMgr.getEcoSleepRemainSec());
+        json += "\"ap_remain_sec\":" + String(WiFiMgr.getAPShutdownRemainSec());
         json += "},";
         json += "\"auth\":{";
         json += "\"logged_in\":" + String(checkAuth() ? "true" : "false") + ",";
@@ -196,7 +177,7 @@ void WebService::registerRoutes() {
     // 3.1 主控芯片实时温度独立接口
     auto handleTemp = [this]() {
         sendJsonHeaders(_server);
-        float temp = getCachedCpuTemp();
+        float temp = temperatureRead();
         String json;
         json.reserve(64);
         json = "{\"ok\":true,\"temperature\":";
@@ -505,22 +486,6 @@ void WebService::registerRoutes() {
         }
     });
 
-    // 14.2 切换 Wi-Fi 冰封省电模式 (连续 3 分钟无访问自动关闭 Wi-Fi 射频)
-    _server.on("/api/wifi/eco", HTTP_POST, [this]() {
-        sendJsonHeaders(_server);
-        bool nextState = !WiFiMgr.isEcoSleepEnabled();
-        if (_server.hasArg("enable")) {
-            String v = _server.arg("enable");
-            nextState = (v == "1" || v == "true" || v == "on");
-        }
-        WiFiMgr.setEcoSleepEnabled(nextState);
-        if (nextState) {
-            _server.send(200, "application/json", "{\"ok\":true,\"eco_enabled\":true,\"msg\":\"❄️ 已开启冰封省电模式：连续 3 分钟无网页访问将关闭 Wi-Fi 射频 (短按板载 BOOT 键可 0.6s 秒醒)\"}");
-        } else {
-            _server.send(200, "application/json", "{\"ok\":true,\"eco_enabled\":false,\"msg\":\"📶 已关闭冰封省电模式：保持 24 小时局域网常驻在线\"}");
-        }
-    });
-
     // 15. 系统软重启
     _server.on("/api/system/reboot", HTTP_POST, [this]() {
         sendJsonHeaders(_server);
@@ -774,7 +739,6 @@ void WebService::handleUpdateDone() {
 }
 
 void WebService::handleUpdateUpload() {
-    WiFiMgr.notifyActivity();
     if (!checkAuth()) {
         s_otaErrorMsg = "未授权上传，请先登录后台！";
         return;
