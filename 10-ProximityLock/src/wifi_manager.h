@@ -16,6 +16,16 @@ public:
     bool isAPActive() const { return _apActive; }
     uint32_t getAPShutdownRemainSec() const;
 
+    // 闲置自动关闭 Wi-Fi 射频 (默认开启: 连续 3 分钟无网页访问自动执行 WIFI_OFF 降温)
+    bool isEcoSleepEnabled() const { return _ecoSleepEnabled; }
+    bool isEcoSleeping() const { return _ecoSleeping; }
+    bool isRadioOff() const { return _ecoSleeping || (!isConnected() && !_connecting && !_apActive); }
+    uint32_t getEcoSleepRemainSec() const;
+    void setEcoSleepEnabled(bool enable);
+    void notifyActivity();
+    void enterEcoSleep(const char* reason = "手动休眠");
+    void wakeFromEcoSleep();
+
     String getSTAIP() const;
     String getAPIP() const;
     String getSSID() const { return _ssid; }
@@ -51,6 +61,12 @@ private:
     bool        _hasSavedBSSID;
     bool        _useFastConnect;
 
+    // 闲置自动关闭 Wi-Fi (WIFI_OFF) 状态
+    bool        _ecoSleepEnabled;
+    bool        _ecoSleeping;
+    uint32_t    _lastActivityMs;
+
+    void        applyCountryConfig();
     void        startConnectSTA();
 };
 

@@ -64,6 +64,7 @@ bool WebService::checkAuth() {
 }
 
 static void sendJsonHeaders(WebServer& server) {
+    WiFiMgr.notifyActivity();
     server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
     server.sendHeader("Pragma", "no-cache");
     server.sendHeader("Expires", "0");
@@ -80,6 +81,7 @@ void WebService::begin() {
 }
 
 void WebService::loop() {
+    if (WiFiMgr.isRadioOff()) return;
     _server.handleClient();
 }
 
@@ -164,7 +166,10 @@ void WebService::registerRoutes() {
         json += "\"ap_name\":\"" + WiFiMgr.getAPName() + "\",";
         json += "\"mdns\":\"" + WiFiMgr.getMDNSName() + ".local\",";
         json += "\"ap_active\":" + String(WiFiMgr.isAPActive() ? "true" : "false") + ",";
-        json += "\"ap_remain_sec\":" + String(WiFiMgr.getAPShutdownRemainSec());
+        json += "\"ap_remain_sec\":" + String(WiFiMgr.getAPShutdownRemainSec()) + ",";
+        json += "\"eco_enabled\":" + String(WiFiMgr.isEcoSleepEnabled() ? "true" : "false") + ",";
+        json += "\"eco_sleeping\":" + String(WiFiMgr.isEcoSleeping() ? "true" : "false") + ",";
+        json += "\"eco_remain_sec\":" + String(WiFiMgr.getEcoSleepRemainSec());
         json += "},";
         json += "\"auth\":{";
         json += "\"logged_in\":" + String(checkAuth() ? "true" : "false") + ",";
@@ -486,6 +491,22 @@ void WebService::registerRoutes() {
         }
     });
 
+    // 14.2 切换闲置自动关闭 Wi-Fi 射频模式 (连续 3 分钟无访问自动关闭 Wi-Fi)
+    _server.on("/api/wifi/eco", HTTP_POST, [this]() {
+        sendJsonHeaders(_server);
+        bool nextState = !WiFiMgr.isEcoSleepEnabled();
+        if (_server.hasArg("enable")) {
+            String v = _server.arg("enable");
+            nextState = (v == "1" || v == "true" || v == "on");
+        }
+        WiFiMgr.setEcoSleepEnabled(nextState);
+        if (nextState) {
+            _server.send(200, "application/json", "{\"ok\":true,\"eco_enabled\":true,\"msg\":\"❄️ 已开启闲置休眠：连续 3 分钟无网页访问将自动关闭 Wi-Fi 射频 (短按 BOOT 键 0.6s 秒醒)\"}");
+        } else {
+            _server.send(200, "application/json", "{\"ok\":true,\"eco_enabled\":false,\"msg\":\"📶 已关闭闲置休眠：保持 24 小时局域网常驻在线\"}");
+        }
+    });
+
     // 15. 系统软重启
     _server.on("/api/system/reboot", HTTP_POST, [this]() {
         sendJsonHeaders(_server);
@@ -739,6 +760,7 @@ void WebService::handleUpdateDone() {
 }
 
 void WebService::handleUpdateUpload() {
+    WiFiMgr.notifyActivity();
     if (!checkAuth()) {
         s_otaErrorMsg = "未授权上传，请先登录后台！";
         return;
