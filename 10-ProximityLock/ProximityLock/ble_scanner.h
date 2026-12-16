@@ -37,12 +37,13 @@ public:
     
     // 配对与绑定管理
     bool isPaired() const { return _hasBoundDevice || _hasBondedCompanion || _isCompanionConnected; }
-    String getBoundMAC() const { return _boundMAC; }
-    String getBoundName() const { return _boundName; }
+    String getBoundMAC() const;
+    String getBoundName() const;
     String getBLEName() const { return _bleName; }
     void clearBond();
     void startPairing(uint32_t timeoutMs = 8000);
     bool checkPairingFinished();
+    bool isPairingActive() const { return _pairingActive; }
 
     // 伴侣直连保活管理 (专为 iPhone / Apple Watch / 安卓手机与全功能手表打造)
     bool isCompanionConnected() const { return _isCompanionConnected; }
@@ -61,7 +62,7 @@ public:
     bool isPhonePairModeActive() const { return _phonePairModeActive; }
     uint32_t getPhonePairRemainSec() const;
     bool hasIncomingPairRequest() const { return _hasIncomingPair; }
-    String getIncomingPairMAC() const { return _incomingPairMAC; }
+    String getIncomingPairMAC() const;
     void confirmIncomingPair(const String& name = "");
     void rejectIncomingPair();
     void onIncomingPhoneConnection(const String& mac);
@@ -81,14 +82,21 @@ public:
     void loop();
     bool isAdvertising() const { return _isAdvertising; }
     void setAdvertisingState(bool adv) { _isAdvertising = adv; }
-    float getFilteredRSSI() const { return _filter.get(); }
+    bool  hasValidRssi() const;
+    float getFilteredRSSI() const;
     int   getLastRawRSSI() const { return _lastRawRssi; }
-    uint32_t getLastSeenElapsed() const { return millis() - _lastSeenMs; }
+    uint32_t getLastSeenElapsed() const {
+        uint32_t last = _lastSeenMs;
+        if (last == 0) return UINT32_MAX;
+        return millis() - last;
+    }
     bool  isSignalAlive(uint32_t timeoutMs) const {
+        uint32_t last = _lastSeenMs;
+        if (last == 0) return false;
         if (_isCompanionConnected) {
-            return (millis() - _lastSeenMs < timeoutMs);
+            return (millis() - last < timeoutMs);
         }
-        return (_hasBoundDevice && (millis() - _lastSeenMs < timeoutMs));
+        return (_hasBoundDevice && (millis() - last < timeoutMs));
     }
 
 private:
@@ -105,51 +113,58 @@ private:
     BLECharacteristic* _pInputConsumer;
     RSSIFilter         _filter;
 
-    bool           _hasBoundDevice;
-    String         _boundMAC;
-    String         _boundName;
-    String         _bleName;
-    uint32_t       _lastSeenMs;
-    int            _lastRawRssi;
+    volatile bool     _hasBoundDevice;
+    String            _boundMAC;
+    String            _boundName;
+    String            _bleName;
+    volatile uint32_t _lastSeenMs;
+    volatile int      _lastRawRssi;
 
-    // 伴侣直连保活链路状态
-    bool           _isCompanionConnected;
-    bool           _hasBondedCompanion;
-    bool           _isAdvertising;
-    uint16_t       _connId;
-    uint8_t        _connectedBda[6];
-    uint32_t       _lastRssiReadMs;
-    uint32_t       _connectedAtMs;
+    // 伴侣直连保活链路状态 (Core 0 BLE 回调与 Core 1 主循环共享)
+    volatile bool     _isCompanionConnected;
+    volatile bool     _hasBondedCompanion;
+    volatile bool     _isAdvertising;
+    volatile uint16_t _connId;
+    uint8_t           _connectedBda[6];
+    uint32_t          _lastRssiReadMs;
+    volatile uint32_t _connectedAtMs;
+
+    // 异步 NVS 持久化脏标记 (避免在 Core 0 BLE 协议栈回调线程直接写 Flash)
+    volatile bool     _dirtySaveMac;
+    volatile bool     _dirtySaveName;
+    volatile bool     _dirtySaveBonded;
+    void              flushPendingPrefs();
 
     // 苹果健康连接时序状态
-    bool           _pendingSecurityReq;
-    uint32_t       _securityReqDelayMs;
-    bool           _pendingConnParamUpdate;
-    uint32_t       _connParamUpdateDelayMs;
-    uint8_t        _connParamRetryCount;
-    bool           _isFastAdv;
-    uint32_t       _fastAdvStartMs;
-    void           applyCompanionConnParams();
+    volatile bool     _pendingSecurityReq;
+    volatile uint32_t _securityReqDelayMs;
+    volatile bool     _pendingConnParamUpdate;
+    volatile uint32_t _connParamUpdateDelayMs;
+    volatile uint8_t  _connParamRetryCount;
+    volatile bool     _isFastAdv;
+    volatile uint32_t _fastAdvStartMs;
+    void              applyCompanionConnParams();
 
     // 贴近配对模式临时状态
-    bool           _pairingActive;
-    uint32_t       _pairingStartMs;
-    uint32_t       _pairingTimeoutMs;
-    String         _bestCandidateMAC;
-    String         _bestCandidateName;
-    int            _bestCandidateRSSI;
+    volatile bool     _pairingActive;
+    uint32_t          _pairingStartMs;
+    uint32_t          _pairingTimeoutMs;
+    String            _bestCandidateMAC;
+    String            _bestCandidateName;
+    volatile int      _bestCandidateRSSI;
 
     // 手机主动连接配对状态
-    bool           _phonePairModeActive;
-    uint32_t       _phonePairStartMs;
-    uint32_t       _phonePairTimeoutMs;
-    bool           _hasIncomingPair;
-    String         _incomingPairMAC;
-    uint32_t       _incomingPairMs;
+    volatile bool     _phonePairModeActive;
+    uint32_t          _phonePairStartMs;
+    uint32_t          _phonePairTimeoutMs;
+    volatile bool     _hasIncomingPair;
+    String            _incomingPairMAC;
+    uint32_t          _incomingPairMs;
 
-    // 缓存周边发现的活跃外设
+    // 缓存周边发现的活跃外设与跨核共享字符串/滤波器互斥锁
     std::vector<DiscoveredDevice> _discoveredDevices;
-    SemaphoreHandle_t _mutex;
+    SemaphoreHandle_t         _mutex;
+    mutable SemaphoreHandle_t _stateMutex;
 };
 
 extern BLETracker Tracker;

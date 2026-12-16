@@ -23,12 +23,16 @@ bool                    g_autoUnlockEnabled = false;
 uint32_t                g_stateEnterMs = 0;
 uint32_t                g_pauseStartMs = 0;
 static bool             g_monitorEnabled = false;
+static bool             g_bootGraceActive = false;
+static uint32_t         g_bootGraceStartMs = 0;
 
+#if ENABLE_TOUCH_PINS
 // 触摸引脚基准值 (自动校准)
 static uint32_t         g_touchBaselineOS = 0;
 static uint32_t         g_touchBaselinePause = 0;
 static uint32_t         g_lastTouchOSMs = 0;
 static uint32_t         g_lastTouchPauseMs = 0;
+#endif
 
 // 按键长按检测
 static uint32_t         g_bootPressStartMs = 0;
@@ -93,17 +97,25 @@ void setup() {
     Locker.begin();
 
     Serial.begin(115200);
+    Serial.setTimeout(50);
 
     pinMode(PIN_LED, OUTPUT);
     digitalWrite(PIN_LED, LOW);
     pinMode(PIN_BOOT, INPUT_PULLUP);
 
-    // 载入持久化配置
+    // 载入持久化配置 (带边界自愈保护，防旧版或异常 NVS 值破坏状态机迟滞)
     g_prefs.begin("prox_cfg", false);
-    g_osMode = (OperatingSystem)g_prefs.getUChar("os_mode", OS_WINDOWS);
-    g_lockRSSI = g_prefs.getInt("lock_rssi", DEFAULT_LOCK_RSSI);
-    g_unlockRSSI = g_prefs.getInt("unlock_rssi", DEFAULT_UNLOCK_RSSI);
+    uint8_t savedOs = g_prefs.getUChar("os_mode", OS_WINDOWS);
+    g_osMode = (savedOs <= (uint8_t)OS_LINUX) ? (OperatingSystem)savedOs : OS_WINDOWS;
+    g_lockRSSI = constrain(g_prefs.getInt("lock_rssi", DEFAULT_LOCK_RSSI), -100, -46);
+    g_unlockRSSI = constrain(g_prefs.getInt("unlock_rssi", DEFAULT_UNLOCK_RSSI), -94, -40);
+    if (g_unlockRSSI < g_lockRSSI + 6) {
+        g_unlockRSSI = constrain(g_lockRSSI + 6, -94, -40);
+    }
     g_leaveTimeoutMs = g_prefs.getULong("timeout_ms", DEFAULT_LEAVE_TIMEOUT_MS);
+    if (g_leaveTimeoutMs < 500 || g_leaveTimeoutMs > 30000) {
+        g_leaveTimeoutMs = DEFAULT_LEAVE_TIMEOUT_MS;
+    }
     g_unlockPassword = g_prefs.getString("unlock_pwd", "");
     g_autoUnlockEnabled = g_prefs.getBool("auto_unlock", false);
     g_prefs.end();
@@ -124,10 +136,16 @@ void setup() {
     g_touchBaselinePause = touchRead(PIN_TOUCH_PAUSE);
 #endif
 
+    uint32_t bootNow = millis();
+    g_stateEnterMs = bootNow;
     if (Tracker.isPaired()) {
         g_state = STATE_PRESENT;
+        // 开机 20 秒首连保护窗口：重启板子时给予手机充分的后台自动回连时间，避免误锁刚坐下的电脑
+        g_bootGraceActive = true;
+        g_bootGraceStartMs = bootNow;
     } else {
         g_state = STATE_UNPAIRED;
+        g_bootGraceActive = false;
     }
 
     Serial.println("\n=======================================================");
@@ -183,6 +201,12 @@ void loop() {
                     digitalWrite(PIN_LED, HIGH); delay(100);
                     digitalWrite(PIN_LED, LOW); delay(100);
                 }
+            } else if (!Tracker.isPairingActive()) {
+                // 配对超时未找到目标：安全恢复至原有状态，彻底杜绝永久卡死在 STATE_PAIRING
+                g_state = Tracker.isPaired() ? STATE_PRESENT : STATE_UNPAIRED;
+                g_stateEnterMs = now;
+                Serial.printf("[状态] 贴近配对结束，恢复至 %s 状态.\n",
+                              (g_state == STATE_PRESENT) ? "在场守护" : "未配对");
             }
             break;
 
@@ -192,7 +216,16 @@ void loop() {
                 break;
             }
 
-            // 关键优化 2: 回座解锁后的“在场保护冷静期 (Grace Period)”
+            // 关键优化 2: 开机 20 秒首次回连冷静期（一旦收到首包信号立即结束）
+            if (g_bootGraceActive) {
+                if (Tracker.isSignalAlive(g_leaveTimeoutMs) || (now - g_bootGraceStartMs >= 20000)) {
+                    g_bootGraceActive = false;
+                } else {
+                    break;
+                }
+            }
+
+            // 关键优化 3: 回座解锁后的“在场保护冷静期 (Grace Period)”
             // 刚坐下 8 秒内，人体遮挡或信标重连可能导致瞬态掉包或信号抖动，坚决不进入 LEAVING
             if (now - g_stateEnterMs < 8000) {
                 break;
@@ -219,10 +252,11 @@ void loop() {
             }
 
             bool signalAlive = Tracker.isSignalAlive(4000);
+            bool hasRssi = Tracker.hasValidRssi();
             float rssi = Tracker.getFilteredRSSI();
 
-            // 如果在超时时间内信号恢复（带 3dBm 迟滞），返回在场状态
-            if (signalAlive && rssi >= (float)(g_lockRSSI + 3)) {
+            // 如果在超时时间内信号恢复（必须已采集到真实有效 RSSI 且带 3dBm 迟滞），返回在场状态
+            if (signalAlive && hasRssi && rssi >= (float)(g_lockRSSI + 3)) {
                 g_state = STATE_PRESENT;
                 g_stateEnterMs = now;
                 Serial.println("[状态] 信号恢复，取消锁屏，保持在场.");
@@ -251,10 +285,11 @@ void loop() {
             }
 
             bool signalAlive = Tracker.isSignalAlive(4500);
+            bool hasRssi = Tracker.hasValidRssi();
             float rssi = Tracker.getFilteredRSSI();
 
-            // 当回到工位，且信号高于解锁阈值
-            if (signalAlive && rssi >= (float)g_unlockRSSI) {
+            // 当回到工位：必须确认已收到有效物理 RSSI 且高于解锁阈值，彻底杜绝断连重连首帧未初始化误解锁！
+            if (signalAlive && hasRssi && rssi >= (float)g_unlockRSSI) {
                 if (g_autoUnlockEnabled) {
                     Serial.printf("\n✨ [欢迎归位] 目标靠近 (RSSI: %.1f dBm)，自动唤醒屏幕并执行开屏解锁!\n", rssi);
                     Locker.unlock(g_osMode, g_unlockPassword);
@@ -271,25 +306,36 @@ void loop() {
         case STATE_PAUSED: {
             if (now - g_pauseStartMs >= DEFAULT_PAUSE_DURATION_MS) {
                 g_state = STATE_PRESENT;
+                g_stateEnterMs = now;
                 Serial.println("[状态] 会议免打扰时间结束，恢复自动锁屏监护.");
             }
             break;
         }
     }
 
-    // 6. 实时 ASCII 信号柱状图打印
-    if (g_monitorEnabled && Tracker.isPaired() && (now % 500 < 20)) {
+    // 6. 实时 ASCII 信号柱状图打印 (使用时间差判定，避免 25ms 主循环步长跳过 20ms 取模窗口)
+    static uint32_t s_lastMonitorMs = 0;
+    if (g_monitorEnabled && Tracker.isPaired() && (now - s_lastMonitorMs >= 500)) {
+        s_lastMonitorMs = now;
         float fRssi = Tracker.getFilteredRSSI();
-        int bars = map(constrain((int)fRssi, -95, -45), -95, -45, 0, 20);
-        Serial.printf("\rRSSI: %5.1f dBm [", fRssi);
+        int bars = Tracker.hasValidRssi() ? map(constrain((int)fRssi, -95, -45), -95, -45, 0, 20) : 0;
+        if (Tracker.hasValidRssi()) {
+            Serial.printf("\rRSSI: %5.1f dBm [", fRssi);
+        } else {
+            Serial.print("\rRSSI:   --  dBm [");
+        }
         for (int i = 0; i < 20; i++) {
             Serial.print(i < bars ? "=" : " ");
         }
-        Serial.printf("] 状态: %s (耗时: %lums)   ", 
-                      g_state == STATE_PRESENT ? "在场" : 
-                      g_state == STATE_LEAVING ? "离开中" :
-                      g_state == STATE_LOCKED  ? "已锁定" : "暂停",
-                      Tracker.getLastSeenElapsed());
+        uint32_t elapsed = Tracker.getLastSeenElapsed();
+        const char* stateLabel = (g_state == STATE_PRESENT) ? "在场" :
+                                 (g_state == STATE_LEAVING) ? "离开中" :
+                                 (g_state == STATE_LOCKED)  ? "已锁定" : "暂停";
+        if (elapsed == UINT32_MAX) {
+            Serial.printf("] 状态: %s (无信号)      ", stateLabel);
+        } else {
+            Serial.printf("] 状态: %s (耗时: %lums)   ", stateLabel, (unsigned long)elapsed);
+        }
     }
 
     // 7. 板载 LED 视觉反馈
@@ -429,12 +475,30 @@ void updateLedFeedback() {
 }
 
 // ==========================================
-// 串口交互命令行 (CLI)
+// 串口交互命令行 (非阻塞行缓冲 CLI，绝不阻塞主循环)
 // ==========================================
 void handleSerialCLI() {
-    if (!Serial.available()) return;
+    static char s_cliBuf[160];
+    static size_t s_cliLen = 0;
 
-    String line = Serial.readStringUntil('\n');
+    bool lineReady = false;
+    while (Serial.available() > 0) {
+        int ch = Serial.read();
+        if (ch < 0) break;
+        if (ch == '\r' || ch == '\n') {
+            if (s_cliLen > 0) {
+                s_cliBuf[s_cliLen] = '\0';
+                lineReady = true;
+                s_cliLen = 0;
+                break;
+            }
+        } else if (s_cliLen + 1 < sizeof(s_cliBuf)) {
+            s_cliBuf[s_cliLen++] = (char)ch;
+        }
+    }
+    if (!lineReady) return;
+
+    String line(s_cliBuf);
     line.trim();
     if (line.length() == 0) return;
 
@@ -470,8 +534,17 @@ void handleSerialCLI() {
             saveRuntimeSettings(g_lockRSSI, g_unlockRSSI, g_leaveTimeoutMs, g_osMode, "");
             Serial.println("[配置] 已清空开屏解锁密码 (切换为无密码唤醒模式).");
         } else if (arg.length() > 0) {
-            saveRuntimeSettings(g_lockRSSI, g_unlockRSSI, g_leaveTimeoutMs, g_osMode, arg);
-            Serial.println("[配置] 开屏解锁密码已更新保存.");
+            bool asciiOk = (arg.length() <= 64);
+            for (size_t i = 0; asciiOk && i < arg.length(); ++i) {
+                uint8_t ch = (uint8_t)arg[i];
+                if (ch < 0x20 || ch > 0x7E) asciiOk = false;
+            }
+            if (!asciiOk) {
+                Serial.println("[配置] 错误: 开屏密码仅支持 <= 64 字节的可打印 ASCII 字符.");
+            } else {
+                saveRuntimeSettings(g_lockRSSI, g_unlockRSSI, g_leaveTimeoutMs, g_osMode, arg);
+                Serial.println("[配置] 开屏解锁密码已更新保存.");
+            }
         } else {
             Serial.printf("当前密码状态: %s\n用法: pwd <密码> (设置密码) | pwd clear (清除密码)\n",
                           g_unlockPassword.length() > 0 ? "已设置" : "未设置(仅唤醒)");
@@ -496,13 +569,13 @@ void handleSerialCLI() {
         else Serial.println("用法: os win | os mac | os linux");
     } else if (cmd == "thresh") {
         int l = arg.toInt();
-        if (l < -40 && l > -100) {
+        if (l <= -46 && l >= -100) {
             g_lockRSSI = l;
-            g_unlockRSSI = l + 12; // 解锁阈值自动加 12dBm 形成自然迟滞
+            g_unlockRSSI = constrain(l + 12, -94, -40); // 解锁阈值自动加 12dBm 且不超过 -40dBm 上限
             saveRuntimeSettings(g_lockRSSI, g_unlockRSSI, g_leaveTimeoutMs, g_osMode, g_unlockPassword);
             Serial.printf("锁定阈值已更新: 离开 <= %d dBm, 归位 >= %d dBm\n", g_lockRSSI, g_unlockRSSI);
         } else {
-            Serial.println("用法: thresh <rssi_value> (例如: thresh -82)");
+            Serial.println("用法: thresh <rssi_value> (范围 -100 ~ -46，例如: thresh -82)");
         }
     } else if (cmd == "timeout") {
         uint32_t t = arg.toInt();
@@ -531,17 +604,34 @@ void handleSerialCLI() {
         } else if (lowerArg == "eco off" || lowerArg == "eco 0") {
             WiFiMgr.setEcoSleepEnabled(false);
         } else {
-            int sp = arg.indexOf(' ');
-            if (sp != -1) {
-                String ssid = arg.substring(0, sp);
-                String pass = arg.substring(sp + 1);
-                ssid.trim();
-                pass.trim();
-                WiFiMgr.saveWiFiConfig(ssid, pass);
-            } else if (arg.length() > 0) {
-                WiFiMgr.saveWiFiConfig(arg, "");
+            // 支持带引号的含空格 SSID: wifi "My Home WiFi" password
+            String ssid, pass;
+            if (arg.startsWith("\"")) {
+                int endQ = arg.indexOf('"', 1);
+                if (endQ != -1) {
+                    ssid = arg.substring(1, endQ);
+                    pass = arg.substring(endQ + 1);
+                    pass.trim();
+                } else {
+                    ssid = arg.substring(1);
+                }
             } else {
-                Serial.println("用法: wifi <SSID> <密码> | wifi on | wifi off | wifi eco <on|off> | wifi clear");
+                int sp = arg.indexOf(' ');
+                if (sp != -1) {
+                    ssid = arg.substring(0, sp);
+                    pass = arg.substring(sp + 1);
+                } else {
+                    ssid = arg;
+                }
+            }
+            ssid.trim();
+            pass.trim();
+            if (ssid.length() > 32 || pass.length() > 64) {
+                Serial.println("[WiFi] 错误: SSID(<=32字节)或密码(<=64字节)超出标准长度限制.");
+            } else if (ssid.length() > 0) {
+                WiFiMgr.saveWiFiConfig(ssid, pass);
+            } else {
+                Serial.println("用法: wifi <SSID> <密码> | wifi \"含空格SSID\" <密码> | wifi on | wifi off | wifi eco <on|off> | wifi clear");
             }
         }
     } else if (cmd == "auth") {
@@ -559,6 +649,8 @@ void handleSerialCLI() {
 void printStatus() {
     const char* osNames[] = {"Windows (Win+L)", "macOS (Cmd+Ctrl+Q)", "Linux (Ctrl+Alt+L / Super+L)"};
     const char* stateNames[] = {"未配对", "配对中", "在场(工作中)", "离开预警", "已锁定", "会议免打扰"};
+    int stateIdx = ((uint8_t)g_state <= 5) ? (int)g_state : 0;
+    int osIdx    = ((uint8_t)g_osMode <= 2) ? (int)g_osMode : 0;
 
     Serial.println("\n----------------- 当前运行状态 -----------------");
     Serial.printf("当前固件版本 : v%s\n", FIRMWARE_VERSION);
@@ -566,11 +658,20 @@ void printStatus() {
     Serial.printf("绑定设备 MAC : %s (%s)\n", 
                   Tracker.isPaired() ? Tracker.getBoundMAC().c_str() : "未绑定",
                   Tracker.getBoundName().length() > 0 ? Tracker.getBoundName().c_str() : "无备注");
-    Serial.printf("当前运行状态 : %s\n", stateNames[g_state]);
-    Serial.printf("目标操作系统 : %s\n", osNames[g_osMode]);
+    Serial.printf("当前运行状态 : %s\n", stateNames[stateIdx]);
+    Serial.printf("目标操作系统 : %s\n", osNames[osIdx]);
     Serial.printf("开屏行为模式 : %s\n", g_autoUnlockEnabled ? (g_unlockPassword.length() > 0 ? "自动输入密码解锁" : "自动滑起壁纸/免密解锁") : "仅唤醒点亮屏幕 (未开启自动解锁)");
-    Serial.printf("当前过滤信号 : %.1f dBm (最后收到: %lu 毫秒前)\n", 
-                  Tracker.getFilteredRSSI(), Tracker.getLastSeenElapsed());
+    if (Tracker.hasValidRssi()) {
+        uint32_t elapsed = Tracker.getLastSeenElapsed();
+        if (elapsed == UINT32_MAX) {
+            Serial.printf("当前过滤信号 : %.1f dBm (无最新心跳)\n", Tracker.getFilteredRSSI());
+        } else {
+            Serial.printf("当前过滤信号 : %.1f dBm (最后收到: %lu 毫秒前)\n", 
+                          Tracker.getFilteredRSSI(), (unsigned long)elapsed);
+        }
+    } else {
+        Serial.println("当前过滤信号 : -- dBm (等待有效蓝牙信号)");
+    }
     Serial.printf("距离判定阈值 : 离开 <= %d dBm | 回位 >= %d dBm\n", g_lockRSSI, g_unlockRSSI);
     Serial.printf("锁屏超时判定 : %lu 毫秒\n", g_leaveTimeoutMs);
     

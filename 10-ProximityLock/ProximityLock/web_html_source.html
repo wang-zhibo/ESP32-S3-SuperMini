@@ -401,7 +401,7 @@
         <div>
           <div style="display:flex; align-items:center; gap:8px;">
             <div class="brand-title">ProximityLock</div>
-            <span style="font-size:10px; background:rgba(56, 189, 248, 0.15); color:var(--accent-blue); padding:1px 6px; border-radius:6px; font-weight:700; border:1px solid rgba(56, 189, 248, 0.3);" id="dashFirmwareVersion">v2.8.6</span>
+            <span style="font-size:10px; background:rgba(56, 189, 248, 0.15); color:var(--accent-blue); padding:1px 6px; border-radius:6px; font-weight:700; border:1px solid rgba(56, 189, 248, 0.3);" id="dashFirmwareVersion">v2.8.7</span>
           </div>
           <div class="brand-sub">ESP32-S3 物理锁屏保镖</div>
         </div>
@@ -423,10 +423,10 @@
 
     <!-- Navigation Tabs -->
     <div class="tabs">
-      <button class="tab-btn active" onclick="switchTab('dashboard')">📊 仪表盘</button>
-      <button class="tab-btn" onclick="switchTab('ble')">📡 蓝牙配对</button>
-      <button class="tab-btn" onclick="switchTab('settings')">⚙️ 阈值设置</button>
-      <button class="tab-btn" onclick="switchTab('wifi')">📶 网络配置</button>
+      <button class="tab-btn active" onclick="switchTab('dashboard', this)">📊 仪表盘</button>
+      <button class="tab-btn" onclick="switchTab('ble', this)">📡 蓝牙配对</button>
+      <button class="tab-btn" onclick="switchTab('settings', this)">⚙️ 阈值设置</button>
+      <button class="tab-btn" onclick="switchTab('wifi', this)">📶 网络配置</button>
     </div>
 
     <!-- Tab 1: Dashboard -->
@@ -475,7 +475,7 @@
           </div>
           <div class="info-box">
             <div class="info-label">固件与内存</div>
-            <div class="info-value" id="dashFirmwareVer" style="color:var(--accent-blue);">v2.8.6</div>
+            <div class="info-value" id="dashFirmwareVer" style="color:var(--accent-blue);">v2.8.7</div>
             <div style="font-size:10px; color:var(--text-sub);" id="dashFreeHeap">可用内存: -- KB</div>
           </div>
         </div>
@@ -619,10 +619,10 @@
             <span>离开判定超时 (Timeout)</span>
             <span id="labelTimeout" style="color:var(--accent-yellow); font-weight:700;">4.0 秒</span>
           </div>
-          <input type="range" class="slider" id="sliderTimeout" min="1000" max="10000" step="500" value="4000" oninput="updateSettingsPreview()">
+          <input type="range" class="slider" id="sliderTimeout" min="1000" max="30000" step="500" value="6000" oninput="updateSettingsPreview()">
           <div style="display:flex; justify-content:space-between; font-size:11px; margin-top:3px; margin-bottom:6px;">
             <span style="color:var(--text-sub); font-weight:600;">⬅️ 快速灵敏 (1秒 立刻锁)</span>
-            <span style="color:var(--text-sub); font-weight:600;">(10秒 允许短暂离开) 防误锁 ➡️</span>
+            <span style="color:var(--text-sub); font-weight:600;">(30秒 允许短暂离开) 防误锁 ➡️</span>
           </div>
           <div class="form-hint">信号低于锁屏阈值持续此时间后触发锁屏，防止人体短暂转身背对板子时遮挡误锁。</div>
         </div>
@@ -705,7 +705,7 @@
           </div>
           <div class="info-box">
             <div class="info-label">局域网免记 IP 域名 (mDNS)</div>
-            <div class="info-value"><a href="http://proximitylock.local" target="_blank" style="color:var(--accent-green); text-decoration:none;">http://proximitylock.local ↗</a></div>
+            <div class="info-value"><a id="wifiMdnsDisplay" href="http://proximitylock.local" target="_blank" style="color:var(--accent-green); text-decoration:none;">读取中...</a></div>
           </div>
           <div class="info-box" style="grid-column: 1 / -1; display:flex; justify-content:space-between; align-items:center;">
             <div>
@@ -954,11 +954,12 @@
       setTimeout(() => t.classList.remove('show'), 2600);
     }
 
-    function switchTab(name) {
+    function switchTab(name, btnEl) {
       document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
       document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
-      event.currentTarget.classList.add('active');
-      document.getElementById('tab-' + name).classList.add('active');
+      if (btnEl) btnEl.classList.add('active');
+      const tabEl = document.getElementById('tab-' + name);
+      if (tabEl) tabEl.classList.add('active');
       
       if (name === 'settings') {
         loadSettings();
@@ -1007,14 +1008,35 @@
       document.getElementById('markerUnlock').innerText = '▲ 唤醒 ' + unlockVal;
     }
 
+    function escapeHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    let statusFetching = false;
+
     async function fetchStatus() {
+      if (statusFetching) return;
+      statusFetching = true;
       try {
         const res = await apiFetch('/api/status');
         if (!res.ok) return;
         const data = await res.json();
         if (data.auth) {
           if (!data.auth.logged_in) {
+            if (data.firmware_version) {
+              const vText = 'v' + data.firmware_version;
+              const vEl1 = document.getElementById('dashFirmwareVersion');
+              if (vEl1) vEl1.innerText = vText;
+              const vEl2 = document.getElementById('dashFirmwareVer');
+              if (vEl2) vEl2.innerText = vText;
+            }
             showLoginModal(true);
+            return;
           } else {
             showLoginModal(false);
             const userInp = document.getElementById('adminUserVal');
@@ -1025,6 +1047,8 @@
       } catch (e) {
         document.getElementById('headerStatusText').innerText = '失联 / 离线';
         document.getElementById('headerStatusDot').className = 'status-dot dot-unpaired';
+      } finally {
+        statusFetching = false;
       }
     }
 
@@ -1145,7 +1169,7 @@
           compBadge.style.color = 'var(--accent-green)';
         }
         if (compConnectedBox) compConnectedBox.style.display = 'block';
-        if (compDetailText) compDetailText.innerText = `设备: ${data.bound_name} (${data.bound_mac}) | 实时物理链路信号: ${data.current_rssi} dBm`;
+        if (compDetailText) compDetailText.innerText = `设备: ${data.bound_name} (${data.bound_mac}) | 实时物理链路信号: ${rssi > -990 ? (rssi.toFixed(1) + ' dBm') : '--'}`;
       } else if (data.companion_bonded) {
         if (compBadge) {
           compBadge.innerText = '🟡 等待回座重连';
@@ -1164,16 +1188,18 @@
 
       // Net Info & WiFi Status Updates
       const wifi = data.wifi || {};
+      const safeSsid = escapeHtml(wifi.ssid || '');
+      const safeStaIp = escapeHtml(wifi.sta_ip || '');
       const headerWifiText = document.getElementById('headerWifiText');
       const headerWifiDot = document.getElementById('headerWifiDot');
       const headerWifiBadge = document.getElementById('headerWifiBadge');
 
       if (wifi.connected) {
-        headerWifiText.innerHTML = `WiFi: <a href="http://${wifi.sta_ip}" target="_blank" style="color:#fff; text-decoration:underline; font-weight:700;">${wifi.sta_ip}</a>`;
+        headerWifiText.innerHTML = `WiFi: <a href="http://${safeStaIp}" target="_blank" style="color:#fff; text-decoration:underline; font-weight:700;">${safeStaIp}</a>`;
         headerWifiDot.className = 'status-dot dot-present';
         headerWifiBadge.style.borderColor = 'rgba(52, 211, 153, 0.4)';
       } else if (wifi.connecting) {
-        headerWifiText.innerHTML = `WiFi: 正在连接 ${wifi.ssid || ''}...`;
+        headerWifiText.innerHTML = `WiFi: 正在连接 ${safeSsid}...`;
         headerWifiDot.className = 'status-dot dot-leaving';
         headerWifiBadge.style.borderColor = 'rgba(251, 191, 36, 0.4)';
       } else {
@@ -1201,32 +1227,39 @@
       } else {
         apStatusStr = '已休眠关闭 (无设备连接，已关闭射频降温节能)';
       }
+      const safeApStatus = escapeHtml(apStatusStr);
 
       if (staIpDisp && ssidDisp) {
         if (wifi.connected) {
-          staIpDisp.innerHTML = `<a href="http://${wifi.sta_ip}" target="_blank" style="color:var(--accent-blue); text-decoration:underline; font-weight:800; font-size:17px;">http://${wifi.sta_ip} ↗</a>`;
-          ssidDisp.innerHTML = `已成功接入: <b style="color:#fff;">${wifi.ssid}</b> | 信号强度: <b style="color:var(--accent-green);">${wifi.rssi} dBm</b>`;
+          staIpDisp.innerHTML = `<a href="http://${safeStaIp}" target="_blank" style="color:var(--accent-blue); text-decoration:underline; font-weight:800; font-size:17px;">http://${safeStaIp} ↗</a>`;
+          ssidDisp.innerHTML = `已成功接入: <b style="color:#fff;">${safeSsid}</b> | 信号强度: <b style="color:var(--accent-green);">${escapeHtml(wifi.rssi)} dBm</b>`;
           wifiBadgeText.innerHTML = '<span style="color:var(--accent-green); font-weight:700;">已连通局域网</span>';
           wifiStatusDot.className = 'status-dot dot-present';
         } else if (wifi.connecting) {
           staIpDisp.innerHTML = '<span style="color:var(--accent-yellow);">正在获取内网 IP...</span>';
-          ssidDisp.innerHTML = `正在向路由器发起连接: <b>${wifi.ssid}</b>`;
+          ssidDisp.innerHTML = `正在向路由器发起连接: <b>${safeSsid}</b>`;
           wifiBadgeText.innerHTML = '<span style="color:var(--accent-yellow);">连接中...</span>';
           wifiStatusDot.className = 'status-dot dot-leaving';
         } else {
           staIpDisp.innerHTML = '<span style="color:var(--text-sub);">尚未接入 Wi-Fi 路由器</span>';
-          ssidDisp.innerHTML = wifi.ssid ? `上次配置: <b>${wifi.ssid}</b> (连接未就绪)` : '尚未配置路由器 SSID';
+          ssidDisp.innerHTML = wifi.ssid ? `上次配置: <b>${safeSsid}</b> (连接未就绪)` : '尚未配置路由器 SSID';
           wifiBadgeText.innerHTML = '<span style="color:var(--accent-yellow);">AP 直连热点模式</span>';
           wifiStatusDot.className = 'status-dot dot-unpaired';
         }
         if (apNameDisp) apNameDisp.innerText = `热点名称: ${wifi.ap_name} | 状态: ${apStatusStr}`;
       }
 
+      const mdnsDisp = document.getElementById('wifiMdnsDisplay');
+      if (mdnsDisp && wifi.mdns) {
+        mdnsDisp.href = 'http://' + wifi.mdns;
+        mdnsDisp.textContent = 'http://' + wifi.mdns + ' ↗';
+      }
+
       const ecoDisp = document.getElementById('wifiEcoStatusDisplay');
       const ecoBtn = document.getElementById('wifiEcoToggleBtn');
       if (ecoDisp && ecoBtn) {
         if (wifi.eco_enabled) {
-          const remainTxt = wifi.eco_remain_sec > 0 ? ` (${wifi.eco_remain_sec} 秒无操作后关闭 Wi-Fi)` : '';
+          const remainTxt = wifi.eco_remain_sec > 0 ? ` (${escapeHtml(wifi.eco_remain_sec)} 秒无操作后关闭 Wi-Fi)` : '';
           ecoDisp.innerHTML = `<span style="color:#38bdf8; font-weight:700;">已开启闲置休眠</span>${remainTxt}`;
           ecoBtn.innerText = '📶 切回常驻在线';
         } else {
@@ -1238,26 +1271,26 @@
       // Tab 1: Dashboard Net Info Card
       let netHtml = '';
       if (wifi.connected) {
-        const mdnsHost = wifi.mdns || 'proximitylock.local';
+        const safeMdnsHost = escapeHtml(wifi.mdns || 'proximitylock.local');
         netHtml = `
           <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
             <span style="color:var(--text-sub); font-size:13px;">内网局域网访问地址</span>
-            <a href="http://${wifi.sta_ip}" target="_blank" style="color:var(--accent-blue); font-weight:800; font-size:15px; text-decoration:none;">http://${wifi.sta_ip} ↗</a>
+            <a href="http://${safeStaIp}" target="_blank" style="color:var(--accent-blue); font-weight:800; font-size:15px; text-decoration:none;">http://${safeStaIp} ↗</a>
           </div>
           <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
             <span style="color:var(--text-sub); font-size:13px;">局域网免记域名 (mDNS)</span>
-            <a href="http://${mdnsHost}" target="_blank" style="color:var(--accent-green); font-weight:700; text-decoration:none;">http://${mdnsHost} ↗</a>
+            <a href="http://${safeMdnsHost}" target="_blank" style="color:var(--accent-green); font-weight:700; text-decoration:none;">http://${safeMdnsHost} ↗</a>
           </div>
           <div style="display:flex; justify-content:space-between; align-items:center; font-size:12px; color:#64748b; padding-top:6px; border-top:1px solid rgba(255,255,255,0.05);">
-            <span>已连路由器: <b>${wifi.ssid}</b> (${wifi.rssi} dBm)</span>
-            <span>板载热点: <b>${apStatusStr}</b></span>
+            <span>已连路由器: <b>${safeSsid}</b> (${escapeHtml(wifi.rssi)} dBm)</span>
+            <span>板载热点: <b>${safeApStatus}</b></span>
           </div>
         `;
       } else if (wifi.connecting) {
         netHtml = `
           <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
             <span style="color:var(--text-sub);">Wi-Fi 状态</span>
-            <span style="color:var(--accent-yellow); font-weight:700;">🟡 正在连接路由器 [${wifi.ssid}]...</span>
+            <span style="color:var(--accent-yellow); font-weight:700;">🟡 正在连接路由器 [${safeSsid}]...</span>
           </div>
           <div style="font-size:12px; color:var(--text-sub);">正在通过 DHCP 请求局域网 IP，请稍候约 3~5 秒...</div>
         `;
@@ -1298,7 +1331,12 @@
 
       try {
         const res = await apiFetch('/api/ble/devices');
-        rawBleDevices = await res.json() || [];
+        if (!res.ok) {
+          container.innerHTML = '<div style="text-align:center; padding:20px; color:var(--text-sub);">请先登录后再查看周边蓝牙设备.</div>';
+          return;
+        }
+        const list = await res.json();
+        rawBleDevices = Array.isArray(list) ? list : [];
         renderFilteredBleList();
       } catch (e) {
         container.innerHTML = '<div style="text-align:center; padding:20px; color:var(--accent-red);">扫描接口异常，请重试.</div>';
@@ -1343,38 +1381,74 @@
           <div style="text-align:center; padding:28px 16px; color:var(--text-sub); line-height:1.7;">
             <div style="font-size:22px; margin-bottom:4px;">🔍</div>
             未发现满足当前过滤条件的设备。<br>
-            <span style="font-size:12px; color:#94a3b8;">💡 提示：将手机贴近板子，或将右上角信号过滤切换为【🌐 全部设备】查看。</span>
+            <span style="font-size:12px; color:#94a3b8;">💡 提示：请将手机/手环贴近板子（1 米内），或将右上角过滤切换为【🎯 1米范围】后点击刷新。</span>
           </div>
         `;
         return;
       }
 
-      let html = '';
+      container.innerHTML = '';
+      const frag = document.createDocumentFragment();
       filtered.forEach(dev => {
         const isBound = dev.is_bound;
         const isClose = (dev.rssi >= -65);
         const displayName = dev.name || 'BLE 广播外设';
-        html += `
-          <div class="device-item ${isBound ? 'bound' : ''}">
-            <div>
-              <div class="dev-name">
-                ${displayName}
-                ${isBound ? '<span style="font-size:10px; background:var(--accent-blue); color:#000; padding:2px 6px; border-radius:8px; margin-left:4px; font-weight:700;">当前绑定</span>' : ''}
-                ${!isBound && isClose ? '<span style="font-size:10px; background:linear-gradient(135deg,#f97316,#ef4444); color:#fff; padding:2px 6px; border-radius:8px; margin-left:4px; font-weight:700;">🔥 贴近距离</span>' : ''}
-              </div>
-              <div class="dev-mac">${dev.mac}</div>
-            </div>
-            <div style="display:flex; align-items:center; gap:12px;">
-              <div class="dev-rssi">${dev.rssi} dBm</div>
-              ${isBound ? 
-                '<button class="btn btn-secondary" style="padding:4px 8px; font-size:11px;" disabled>已绑定</button>' : 
-                `<button class="btn btn-primary" style="padding:4px 10px; font-size:11px;" onclick="bindDevice('${dev.mac}', '${displayName}')">绑定</button>`
-              }
-            </div>
-          </div>
-        `;
+
+        const item = document.createElement('div');
+        item.className = 'device-item' + (isBound ? ' bound' : '');
+
+        const left = document.createElement('div');
+        const nameEl = document.createElement('div');
+        nameEl.className = 'dev-name';
+        nameEl.appendChild(document.createTextNode(displayName));
+
+        if (isBound) {
+          const badge = document.createElement('span');
+          badge.style.cssText = 'font-size:10px; background:var(--accent-blue); color:#000; padding:2px 6px; border-radius:8px; margin-left:4px; font-weight:700;';
+          badge.textContent = '当前绑定';
+          nameEl.appendChild(badge);
+        } else if (isClose) {
+          const badge = document.createElement('span');
+          badge.style.cssText = 'font-size:10px; background:linear-gradient(135deg,#f97316,#ef4444); color:#fff; padding:2px 6px; border-radius:8px; margin-left:4px; font-weight:700;';
+          badge.textContent = '🔥 贴近距离';
+          nameEl.appendChild(badge);
+        }
+
+        const macEl = document.createElement('div');
+        macEl.className = 'dev-mac';
+        macEl.textContent = dev.mac;
+
+        left.appendChild(nameEl);
+        left.appendChild(macEl);
+
+        const right = document.createElement('div');
+        right.style.cssText = 'display:flex; align-items:center; gap:12px;';
+
+        const rssiEl = document.createElement('div');
+        rssiEl.className = 'dev-rssi';
+        rssiEl.textContent = `${dev.rssi} dBm`;
+
+        const btn = document.createElement('button');
+        if (isBound) {
+          btn.className = 'btn btn-secondary';
+          btn.style.cssText = 'padding:4px 8px; font-size:11px;';
+          btn.disabled = true;
+          btn.textContent = '已绑定';
+        } else {
+          btn.className = 'btn btn-primary';
+          btn.style.cssText = 'padding:4px 10px; font-size:11px;';
+          btn.textContent = '绑定';
+          btn.addEventListener('click', () => bindDevice(dev.mac, displayName));
+        }
+
+        right.appendChild(rssiEl);
+        right.appendChild(btn);
+
+        item.appendChild(left);
+        item.appendChild(right);
+        frag.appendChild(item);
       });
-      container.innerHTML = html;
+      container.appendChild(frag);
     }
 
     async function bindDevice(mac, defaultName) {
@@ -1641,19 +1715,28 @@
 
       try {
         const res = await apiFetch('/api/wifi/scan');
+        if (!res.ok) {
+          select.innerHTML = '<option value="">请先登录后再扫描 Wi-Fi</option>';
+          return;
+        }
         const list = await res.json();
-        if (!list || list.length === 0) {
+        if (!Array.isArray(list) || list.length === 0) {
           select.innerHTML = '<option value="">未找到 Wi-Fi 信号，请重试或直接在下方填写</option>';
           showToast('未找到有效 Wi-Fi 信号，请重试或直接手动输入');
           return;
         }
 
-        let html = '<option value="">-- 请选择扫描到的 Wi-Fi (按信号排序) --</option>';
+        select.innerHTML = '';
+        const defaultOpt = document.createElement('option');
+        defaultOpt.value = '';
+        defaultOpt.textContent = '-- 请选择扫描到的 Wi-Fi (按信号排序) --';
+        select.appendChild(defaultOpt);
         list.forEach(w => {
-          const icon = w.secure ? '🔒' : '🔓';
-          html += `<option value="${w.ssid}">${icon} ${w.ssid} (${w.rssi} dBm)</option>`;
+          const opt = document.createElement('option');
+          opt.value = w.ssid;
+          opt.textContent = `${w.secure ? '🔒' : '🔓'} ${w.ssid} (${w.rssi} dBm)`;
+          select.appendChild(opt);
         });
-        select.innerHTML = html;
         showToast(`扫描完成，发现 ${list.length} 个 Wi-Fi 路由器`);
       } catch (e) {
         select.innerHTML = '<option value="">扫描未能完成，可直接在下方输入框填写</option>';
@@ -1686,20 +1769,27 @@
         const d = await res.json();
         showToast('Wi-Fi凭证已保存，正在向路由器请求内网 IP...');
 
-        // 持续轮询直至联网获取内网 IP
+        // 持续轮询直至联网获取内网 IP (防止重复点击泄漏多个定时器)
+        if (window._wifiCheckTimer) {
+          clearInterval(window._wifiCheckTimer);
+          window._wifiCheckTimer = null;
+        }
         let checkCount = 0;
-        const checkTimer = setInterval(async () => {
+        window._wifiCheckTimer = setInterval(async () => {
           checkCount++;
           try {
             const sRes = await apiFetch('/api/status');
             const sData = await sRes.json();
+            if (sData.auth && !sData.auth.logged_in) return;
             renderDashboard(sData);
 
             if (sData.wifi && sData.wifi.connected) {
-              clearInterval(checkTimer);
+              clearInterval(window._wifiCheckTimer);
+              window._wifiCheckTimer = null;
               showToast(`🎉 成功接入 Wi-Fi！内网 IP: http://${sData.wifi.sta_ip}`);
             } else if (checkCount >= 16) {
-              clearInterval(checkTimer);
+              clearInterval(window._wifiCheckTimer);
+              window._wifiCheckTimer = null;
               showToast('连接超时，请检查密码或 Wi-Fi 信号强度');
             }
           } catch (err) {}

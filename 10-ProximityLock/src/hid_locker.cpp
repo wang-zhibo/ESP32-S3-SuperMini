@@ -12,7 +12,6 @@ static TaskHandle_t s_unlockTaskHandle = NULL;
 static SemaphoreHandle_t s_taskMutex = NULL;
 static SemaphoreHandle_t s_usbMutex = NULL;
 static volatile bool s_isUnlocking = false;
-static OperatingSystem s_targetOS = OS_WINDOWS;
 static String s_targetPassword = "";
 
 static bool takeUsb(TickType_t waitTicks = pdMS_TO_TICKS(200)) {
@@ -35,10 +34,8 @@ static void unlockWorkerTask(void* param) {
 
         s_isUnlocking = true;
         String pwdCopy = "";
-        OperatingSystem osCopy = OS_WINDOWS;
         if (s_taskMutex && xSemaphoreTake(s_taskMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
             pwdCopy = s_targetPassword;
-            osCopy = s_targetOS;
             xSemaphoreGive(s_taskMutex);
         }
 
@@ -97,13 +94,13 @@ static void unlockWorkerTask(void* param) {
             // ==============================================================
             // 核心优化阶段 3: 密码输入框脏数据强力清洗 (彻底清空残留的单个 'l' 或历史误触)
             // ==============================================================
-            // 连发 6 次 Backspace，安全抹除一切残留字符且绝不触发任何误操作快捷键
+            // 连发 16 次 Backspace，安全抹除一切误触残留字符且绝不触发任何误操作快捷键
             if (takeUsb()) {
-                for (int b = 0; b < 6; b++) {
+                for (int b = 0; b < 16; b++) {
                     Keyboard.press(KEY_BACKSPACE);
-                    vTaskDelay(pdMS_TO_TICKS(25));
-                    Keyboard.release(KEY_BACKSPACE);
                     vTaskDelay(pdMS_TO_TICKS(20));
+                    Keyboard.release(KEY_BACKSPACE);
+                    vTaskDelay(pdMS_TO_TICKS(15));
                 }
                 Keyboard.releaseAll();
                 giveUsb();
@@ -115,8 +112,11 @@ static void unlockWorkerTask(void* param) {
             // ==============================================================
             if (takeUsb(pdMS_TO_TICKS(500))) {
                 for (size_t i = 0; i < pwdCopy.length(); i++) {
-                    Keyboard.write(pwdCopy[i]);
-                    vTaskDelay(pdMS_TO_TICKS(30)); // 30ms 击键间隔确保各种操作系统按键缓冲区平滑接收，绝不丢键
+                    uint8_t ch = (uint8_t)pwdCopy[i];
+                    if (ch >= 0x20 && ch <= 0x7E) {
+                        Keyboard.write(ch);
+                        vTaskDelay(pdMS_TO_TICKS(30)); // 30ms 击键间隔确保各种操作系统按键缓冲区平滑接收，绝不丢键
+                    }
                 }
                 vTaskDelay(pdMS_TO_TICKS(80));
                 Keyboard.press(KEY_RETURN);
@@ -245,10 +245,14 @@ void HIDLocker::wakeScreen() {
 
 void HIDLocker::typePassword(const String& password) {
 #if ARDUINO_USB_MODE == 0
+    if (s_isUnlocking) return;
     if (takeUsb(pdMS_TO_TICKS(500))) {
         for (size_t i = 0; i < password.length(); i++) {
-            Keyboard.write(password[i]);
-            delay(30); // 30ms 击键间隔确保各种操作系统按键缓冲区平滑接收，绝不丢键
+            uint8_t ch = (uint8_t)password[i];
+            if (ch >= 0x20 && ch <= 0x7E) {
+                Keyboard.write(ch);
+                delay(30); // 30ms 击键间隔确保各种操作系统按键缓冲区平滑接收，绝不丢键
+            }
         }
         giveUsb();
     }
@@ -256,17 +260,27 @@ void HIDLocker::typePassword(const String& password) {
 }
 
 void HIDLocker::unlock(OperatingSystem os, const String& password) {
+    (void)os;
 #if ARDUINO_USB_MODE == 0
-    if (s_isUnlocking) return; // 正在异步解锁中，避免并发重复触发
-    
-    if (s_taskMutex && xSemaphoreTake(s_taskMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-        s_targetOS = os;
+    if (!s_unlockTaskHandle) return;
+
+    // 关键竞态修复：在互斥锁内先检查并立即置位 s_isUnlocking = true，
+    // 彻底消除 xTaskNotifyGive 发出后后台任务尚未调度期间的并发重入与 lock() 冲突窗口
+    if (s_taskMutex) {
+        if (xSemaphoreTake(s_taskMutex, pdMS_TO_TICKS(50)) != pdTRUE) return;
+        if (s_isUnlocking) {
+            xSemaphoreGive(s_taskMutex);
+            return;
+        }
+        s_isUnlocking = true;
         s_targetPassword = password;
         xSemaphoreGive(s_taskMutex);
+    } else {
+        if (s_isUnlocking) return;
+        s_isUnlocking = true;
+        s_targetPassword = password;
     }
-    if (s_unlockTaskHandle) {
-        xTaskNotifyGive(s_unlockTaskHandle);
-    }
+    xTaskNotifyGive(s_unlockTaskHandle);
 #endif
 }
 

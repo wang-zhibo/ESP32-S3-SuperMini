@@ -10,19 +10,19 @@ public:
     explicit RSSIFilter(float alphaRise = 0.55f, float alphaFall = 0.22f)
         : _alphaRise(alphaRise),
           _alphaFall(alphaFall),
-          _filteredRssi(0.0f),
+          _filteredRssi(-999.0f),
           _initialized(false),
           _lastUpdateMs(0),
           _strongCount(0) {}
 
     void reset() {
         _initialized = false;
-        _filteredRssi = 0.0f;
+        _filteredRssi = -999.0f;
         _lastUpdateMs = 0;
         _strongCount = 0;
     }
 
-    float update(float rawRssi) {
+    float update(float rawRssi, float quickCaptureRssi = -68.0f) {
         uint32_t now = millis();
         // 关键优化 1: 若初次更新，或已失联超过 8 秒，判定为回座重连新事件，直接以当前真实信号对齐
         if (!_initialized || (_lastUpdateMs > 0 && (now - _lastUpdateMs >= 8000))) {
@@ -34,10 +34,10 @@ public:
         }
         _lastUpdateMs = now;
 
-        // 关键优化 2: 不断连回座快速捕获
-        // 当用户走远锁屏但蓝牙未断连（_filteredRssi 处于深衰落区），随后走回桌前连续 2 帧测得近场强信号 (>= -68dBm)
-        // 立即快速收敛对齐，彻底消除从 -88dBm 缓慢爬坡 3 秒才亮屏的滞后感
-        if (rawRssi >= -68.0f && _filteredRssi < -72.0f) {
+        // 关键优化 2: 不断连回座快速捕获（动态跟随用户配置的解锁阈值）
+        // 当用户走远锁屏但蓝牙未断连（_filteredRssi 处于深衰落区），随后走回桌前连续 2 帧测得达到解锁阈值的信号
+        // 立即快速收敛对齐，彻底消除从深衰落区缓慢爬坡 3 秒才亮屏的滞后感
+        if (rawRssi >= quickCaptureRssi && _filteredRssi < (quickCaptureRssi - 4.0f)) {
             _strongCount++;
             if (_strongCount >= 2) {
                 _filteredRssi = rawRssi;
@@ -62,7 +62,7 @@ public:
     }
 
     float get() const {
-        return _filteredRssi;
+        return _initialized ? _filteredRssi : -999.0f;
     }
 
     bool isInitialized() const {

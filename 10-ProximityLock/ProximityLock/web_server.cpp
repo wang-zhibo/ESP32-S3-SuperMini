@@ -8,8 +8,14 @@
 
 WebService WebServ;
 
-static String s_otaErrorMsg = "";
-static bool   s_otaHeaderChecked = false;
+static String   s_otaErrorMsg = "";
+static bool     s_otaHeaderChecked = false;
+static bool     s_otaFinishedOk = false;
+static uint8_t  s_otaHeaderBuf[16] = {0};
+static size_t   s_otaHeaderLen = 0;
+
+static uint8_t  s_loginFailCount = 0;
+static uint32_t s_loginLockUntilMs = 0;
 
 WebService::WebService() : _server(80), _authUser("admin"), _authPass("admin") {}
 
@@ -22,10 +28,14 @@ void WebService::loadCredentials() {
 }
 
 void WebService::generateSessionToken() {
+    // 使用 ESP32-S3 硬件真随机数发生器 (TRNG) 生成 128-bit 高熵 Session Token
     uint32_t r1 = esp_random();
     uint32_t r2 = esp_random();
+    uint32_t r3 = esp_random();
+    uint32_t r4 = esp_random();
     char buf[33];
-    snprintf(buf, sizeof(buf), "%08x%08x%08x%08x", r1, r2, (uint32_t)millis(), (uint32_t)micros());
+    snprintf(buf, sizeof(buf), "%08lx%08lx%08lx%08lx",
+             (unsigned long)r1, (unsigned long)r2, (unsigned long)r3, (unsigned long)r4);
     _sessionToken = String(buf);
 }
 
@@ -36,6 +46,8 @@ void WebService::resetAuth() {
     _prefs.end();
     _authUser = "admin";
     _authPass = "admin";
+    s_loginFailCount = 0;
+    s_loginLockUntilMs = 0;
     generateSessionToken();
     Serial.println("[Auth] 后台登录凭证已重置为默认值 (admin / admin)");
 }
@@ -63,12 +75,53 @@ bool WebService::checkAuth() {
     return false;
 }
 
+bool WebService::requireAuth() {
+    if (!checkAuth()) {
+        _server.send(401, "application/json", "{\"ok\":false,\"msg\":\"未授权，请先登录后台\"}");
+        return false;
+    }
+    return true;
+}
+
 static void sendJsonHeaders(WebServer& server) {
     WiFiMgr.notifyActivity();
     server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
     server.sendHeader("Pragma", "no-cache");
     server.sendHeader("Expires", "0");
-    server.sendHeader("Access-Control-Allow-Origin", "*");
+}
+
+// JSON 字符串安全转义：彻底防止 Wi-Fi SSID / BLE 设备名含双引号、反斜杠或控制字符导致前端解析崩溃
+static String jsonEscape(const String& src) {
+    String out;
+    out.reserve(src.length() + 8);
+    for (size_t i = 0; i < src.length(); ++i) {
+        unsigned char c = (unsigned char)src[i];
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n";  break;
+            case '\r': out += "\\r";  break;
+            case '\t': out += "\\t";  break;
+            default:
+                if (c >= 0x20) {
+                    out += (char)c;
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+// 片内温度传感器 3 秒低频缓存，避免前端每秒轮询反复启停 SAR ADC 传感器
+static float getCachedCpuTemp() {
+    static float s_lastTemp = 0.0f;
+    static uint32_t s_lastReadMs = 0;
+    uint32_t now = millis();
+    if (s_lastReadMs == 0 || (now - s_lastReadMs >= 3000)) {
+        s_lastReadMs = now;
+        s_lastTemp = temperatureRead();
+    }
+    return s_lastTemp;
 }
 
 void WebService::begin() {
@@ -105,9 +158,19 @@ void WebService::registerRoutes() {
         });
     }
 
-    // 3. 设备状态与实时信号接口
+    // 3. 设备状态与实时信号接口 (固定栈缓冲 snprintf，零临时 String 堆碎片)
     _server.on("/api/status", HTTP_GET, [this]() {
         sendJsonHeaders(_server);
+
+        // 隐私保护：未登录时仅返回登录态与固件版本，防止同局域网他人监听用户在场/离座状态、MAC 或 Wi-Fi 信息
+        if (!checkAuth()) {
+            char unauthBuf[96];
+            snprintf(unauthBuf, sizeof(unauthBuf),
+                     "{\"firmware_version\":\"%s\",\"auth\":{\"logged_in\":false}}",
+                     FIRMWARE_VERSION);
+            _server.send(200, "application/json", unauthBuf);
+            return;
+        }
 
         uint32_t now = millis();
         uint32_t pauseRemainSec = 0;
@@ -120,75 +183,69 @@ void WebService::registerRoutes() {
 
         const char* osNames[] = {"Windows (Win+L)", "macOS (Cmd+Ctrl+Q)", "Linux (Ctrl+Alt+L)"};
         const char* stateNames[] = {"未绑定", "贴近配对中", "在场安全监护", "离开预警", "远离已锁屏", "临时暂停免打扰"};
+        int stateIdx = ((uint8_t)g_state <= 5) ? (int)g_state : 0;
+        int osIdx    = ((uint8_t)g_osMode <= 2) ? (int)g_osMode : 0;
 
-        String json;
-        json.reserve(1024); // 内存性能优化：单次预分配，杜绝 1 秒一次的频繁 realloc 堆碎片
-        json = "{";
-        json += "\"state\":" + String((int)g_state) + ",";
-        json += "\"state_str\":\"" + String(stateNames[g_state]) + "\",";
-        json += "\"os_mode\":" + String((int)g_osMode) + ",";
-        json += "\"os_str\":\"" + String(osNames[g_osMode]) + "\",";
-        json += "\"bound_mac\":\"" + Tracker.getBoundMAC() + "\",";
-        json += "\"bound_name\":\"" + Tracker.getBoundName() + "\",";
-        json += "\"ble_name\":\"" + Tracker.getBLEName() + "\",";
-        json += "\"current_rssi\":" + String(Tracker.getFilteredRSSI(), 1) + ",";
-        json += "\"raw_rssi\":" + String(Tracker.getLastRawRSSI()) + ",";
-        json += "\"last_seen_sec\":" + String(Tracker.getLastSeenElapsed() / 1000) + ",";
-        json += "\"lock_rssi\":" + String(g_lockRSSI) + ",";
-        json += "\"unlock_rssi\":" + String(g_unlockRSSI) + ",";
-        json += "\"timeout_ms\":" + String(g_leaveTimeoutMs) + ",";
-        json += "\"is_paused\":" + String(g_state == STATE_PAUSED ? "true" : "false") + ",";
-        json += "\"pause_remain_sec\":" + String(pauseRemainSec) + ",";
-        json += "\"uptime_sec\":" + String(now / 1000) + ",";
-        json += "\"firmware_version\":\"" + String(FIRMWARE_VERSION) + "\",";
-        json += "\"cpu_temp\":" + String(temperatureRead(), 1) + ",";
-        json += "\"free_heap_kb\":" + String(ESP.getFreeHeap() / 1024) + ",";
-        json += "\"has_unlock_pwd\":" + String(g_unlockPassword.length() > 0 ? "true" : "false") + ",";
-        json += "\"auto_unlock\":" + String(g_autoUnlockEnabled ? "true" : "false") + ",";
-        json += "\"usb_hid_ready\":" + String(Locker.isTinyUSBEnabled() ? "true" : "false") + ",";
-        json += "\"companion_connected\":" + String(Tracker.isCompanionConnected() ? "true" : "false") + ",";
-        json += "\"companion_bonded\":" + String(Tracker.hasBondedCompanion() ? "true" : "false") + ",";
-        
-        json += "\"incoming_pair\":{";
-        json += "\"active\":" + String(Tracker.isPhonePairModeActive() ? "true" : "false") + ",";
-        json += "\"has_request\":" + String(Tracker.hasIncomingPairRequest() ? "true" : "false") + ",";
-        json += "\"mac\":\"" + Tracker.getIncomingPairMAC() + "\",";
-        json += "\"remain_sec\":" + String(Tracker.getPhonePairRemainSec());
-        json += "},";
+        String escBoundMac  = jsonEscape(Tracker.getBoundMAC());
+        String escBoundName = jsonEscape(Tracker.getBoundName());
+        String escBleName   = jsonEscape(Tracker.getBLEName());
+        String escInMac     = jsonEscape(Tracker.getIncomingPairMAC());
+        String escStaIp     = jsonEscape(WiFiMgr.getSTAIP());
+        String escApIp      = jsonEscape(WiFiMgr.getAPIP());
+        String escSsid      = jsonEscape(WiFiMgr.getSSID());
+        String escApName    = jsonEscape(WiFiMgr.getAPName());
+        String escMdns      = jsonEscape(WiFiMgr.getMDNSName());
+        String escUser      = jsonEscape(_authUser);
 
-        json += "\"wifi\":{";
-        json += "\"connected\":" + String(WiFiMgr.isConnected() ? "true" : "false") + ",";
-        json += "\"connecting\":" + String(WiFiMgr.isConnecting() ? "true" : "false") + ",";
-        json += "\"sta_ip\":\"" + WiFiMgr.getSTAIP() + "\",";
-        json += "\"ap_ip\":\"" + WiFiMgr.getAPIP() + "\",";
-        json += "\"ssid\":\"" + WiFiMgr.getSSID() + "\",";
-        json += "\"rssi\":" + String(WiFiMgr.getRSSI()) + ",";
-        json += "\"ap_name\":\"" + WiFiMgr.getAPName() + "\",";
-        json += "\"mdns\":\"" + WiFiMgr.getMDNSName() + ".local\",";
-        json += "\"ap_active\":" + String(WiFiMgr.isAPActive() ? "true" : "false") + ",";
-        json += "\"ap_remain_sec\":" + String(WiFiMgr.getAPShutdownRemainSec()) + ",";
-        json += "\"eco_enabled\":" + String(WiFiMgr.isEcoSleepEnabled() ? "true" : "false") + ",";
-        json += "\"eco_sleeping\":" + String(WiFiMgr.isEcoSleeping() ? "true" : "false") + ",";
-        json += "\"eco_remain_sec\":" + String(WiFiMgr.getEcoSleepRemainSec());
-        json += "},";
-        json += "\"auth\":{";
-        json += "\"logged_in\":" + String(checkAuth() ? "true" : "false") + ",";
-        json += "\"user\":\"" + _authUser + "\"";
-        json += "}}";
+        char buf[1536];
+        snprintf(buf, sizeof(buf),
+            "{\"state\":%d,\"state_str\":\"%s\",\"os_mode\":%d,\"os_str\":\"%s\","
+            "\"bound_mac\":\"%s\",\"bound_name\":\"%s\",\"ble_name\":\"%s\","
+            "\"current_rssi\":%.1f,\"raw_rssi\":%d,\"last_seen_sec\":%lu,"
+            "\"lock_rssi\":%d,\"unlock_rssi\":%d,\"timeout_ms\":%lu,"
+            "\"is_paused\":%s,\"pause_remain_sec\":%lu,\"uptime_sec\":%lu,"
+            "\"firmware_version\":\"%s\",\"cpu_temp\":%.1f,\"free_heap_kb\":%lu,"
+            "\"has_unlock_pwd\":%s,\"auto_unlock\":%s,\"usb_hid_ready\":%s,"
+            "\"companion_connected\":%s,\"companion_bonded\":%s,"
+            "\"incoming_pair\":{\"active\":%s,\"has_request\":%s,\"mac\":\"%s\",\"remain_sec\":%lu},"
+            "\"wifi\":{\"connected\":%s,\"connecting\":%s,\"sta_ip\":\"%s\",\"ap_ip\":\"%s\","
+            "\"ssid\":\"%s\",\"rssi\":%d,\"ap_name\":\"%s\",\"mdns\":\"%s.local\","
+            "\"ap_active\":%s,\"ap_remain_sec\":%lu,\"eco_enabled\":%s,\"eco_sleeping\":%s,\"eco_remain_sec\":%lu},"
+            "\"auth\":{\"logged_in\":%s,\"user\":\"%s\"}}",
+            stateIdx, stateNames[stateIdx], osIdx, osNames[osIdx],
+            escBoundMac.c_str(), escBoundName.c_str(), escBleName.c_str(),
+            Tracker.getFilteredRSSI(), Tracker.getLastRawRSSI(), (unsigned long)(Tracker.getLastSeenElapsed() / 1000),
+            g_lockRSSI, g_unlockRSSI, (unsigned long)g_leaveTimeoutMs,
+            (g_state == STATE_PAUSED) ? "true" : "false", (unsigned long)pauseRemainSec, (unsigned long)(now / 1000),
+            FIRMWARE_VERSION, getCachedCpuTemp(), (unsigned long)(ESP.getFreeHeap() / 1024),
+            (g_unlockPassword.length() > 0) ? "true" : "false",
+            g_autoUnlockEnabled ? "true" : "false",
+            Locker.isTinyUSBEnabled() ? "true" : "false",
+            Tracker.isCompanionConnected() ? "true" : "false",
+            Tracker.hasBondedCompanion() ? "true" : "false",
+            Tracker.isPhonePairModeActive() ? "true" : "false",
+            Tracker.hasIncomingPairRequest() ? "true" : "false",
+            escInMac.c_str(), (unsigned long)Tracker.getPhonePairRemainSec(),
+            WiFiMgr.isConnected() ? "true" : "false",
+            WiFiMgr.isConnecting() ? "true" : "false",
+            escStaIp.c_str(), escApIp.c_str(),
+            escSsid.c_str(), WiFiMgr.getRSSI(), escApName.c_str(), escMdns.c_str(),
+            WiFiMgr.isAPActive() ? "true" : "false", (unsigned long)WiFiMgr.getAPShutdownRemainSec(),
+            WiFiMgr.isEcoSleepEnabled() ? "true" : "false",
+            WiFiMgr.isRadioOff() ? "true" : "false",
+            (unsigned long)WiFiMgr.getEcoSleepRemainSec(),
+            checkAuth() ? "true" : "false", escUser.c_str()
+        );
 
-        _server.send(200, "application/json", json);
+        _server.send(200, "application/json", buf);
     });
 
-    // 3.1 主控芯片实时温度独立接口
+    // 3.1 主控芯片实时温度独立接口 (只读无敏感数据)
     auto handleTemp = [this]() {
         sendJsonHeaders(_server);
-        float temp = temperatureRead();
-        String json;
-        json.reserve(64);
-        json = "{\"ok\":true,\"temperature\":";
-        json += String(temp, 1);
-        json += ",\"unit\":\"°C\"}";
-        _server.send(200, "application/json", json);
+        char buf[64];
+        snprintf(buf, sizeof(buf), "{\"ok\":true,\"temperature\":%.1f,\"unit\":\"°C\"}", getCachedCpuTemp());
+        _server.send(200, "application/json", buf);
     };
     _server.on("/api/temperature", HTTP_GET, handleTemp);
     _server.on("/api/temp", HTTP_GET, handleTemp);
@@ -196,19 +253,20 @@ void WebService::registerRoutes() {
     // 4. 周边扫描到的 BLE 设备列表
     _server.on("/api/ble/devices", HTTP_GET, [this]() {
         sendJsonHeaders(_server);
+        if (!requireAuth()) return;
         auto list = Tracker.getDiscoveredDevices();
         String boundMac = Tracker.getBoundMAC();
         uint32_t now = millis();
 
         String json;
-        json.reserve(list.size() * 128 + 32);
+        json.reserve(list.size() * 144 + 32);
         json = "[";
         for (size_t i = 0; i < list.size(); ++i) {
             if (i > 0) json += ",";
             bool isBound = (boundMac.length() > 0 && list[i].mac.equalsIgnoreCase(boundMac));
             json += "{";
-            json += "\"mac\":\"" + list[i].mac + "\",";
-            json += "\"name\":\"" + list[i].name + "\",";
+            json += "\"mac\":\"" + jsonEscape(list[i].mac) + "\",";
+            json += "\"name\":\"" + jsonEscape(list[i].name) + "\",";
             json += "\"rssi\":" + String(list[i].rssi) + ",";
             json += "\"age_sec\":" + String((now - list[i].lastSeenMs) / 1000) + ",";
             json += "\"is_bound\":" + String(isBound ? "true" : "false");
@@ -221,6 +279,7 @@ void WebService::registerRoutes() {
     // 4.1 清空周边扫描缓存
     _server.on("/api/ble/clear", HTTP_POST, [this]() {
         sendJsonHeaders(_server);
+        if (!requireAuth()) return;
         Tracker.clearScanCache();
         _server.send(200, "application/json", "{\"ok\":true,\"msg\":\"已清空扫描缓存\"}");
     });
@@ -228,6 +287,7 @@ void WebService::registerRoutes() {
     // 5. 绑定目标 BLE 设备
     _server.on("/api/ble/bind", HTTP_POST, [this]() {
         sendJsonHeaders(_server);
+        if (!requireAuth()) return;
         String mac = _server.arg("mac");
         String name = _server.arg("name");
 
@@ -245,6 +305,7 @@ void WebService::registerRoutes() {
     // 6. 解除当前绑定
     _server.on("/api/ble/unbind", HTTP_POST, [this]() {
         sendJsonHeaders(_server);
+        if (!requireAuth()) return;
         Tracker.clearBond();
         g_state = STATE_UNPAIRED;
         _server.send(200, "application/json", "{\"ok\":true,\"msg\":\"已成功解除绑定\"}");
@@ -253,6 +314,7 @@ void WebService::registerRoutes() {
     // 7. 贴近雷达快速配对
     _server.on("/api/ble/start_pair", HTTP_POST, [this]() {
         sendJsonHeaders(_server);
+        if (!requireAuth()) return;
         Tracker.startPairing(8000);
         g_state = STATE_PAIRING;
         _server.send(200, "application/json", "{\"ok\":true,\"msg\":\"贴近配对已启动，请将手表/手环贴近板子！\"}");
@@ -261,18 +323,21 @@ void WebService::registerRoutes() {
     // 7.1 手机主动连接配对管理
     _server.on("/api/ble/phone_pair/start", HTTP_POST, [this]() {
         sendJsonHeaders(_server);
+        if (!requireAuth()) return;
         Tracker.startPhonePairMode(60000);
         _server.send(200, "application/json", "{\"ok\":true,\"msg\":\"手机连接配对广播已开启 (限时60秒)\"}");
     });
 
     _server.on("/api/ble/phone_pair/stop", HTTP_POST, [this]() {
         sendJsonHeaders(_server);
+        if (!requireAuth()) return;
         Tracker.stopPhonePairMode();
         _server.send(200, "application/json", "{\"ok\":true,\"msg\":\"已退出手机连接配对广播\"}");
     });
 
     _server.on("/api/ble/phone_pair/confirm", HTTP_POST, [this]() {
         sendJsonHeaders(_server);
+        if (!requireAuth()) return;
         String name = _server.arg("name");
         Tracker.confirmIncomingPair(name);
         if (g_state == STATE_UNPAIRED) {
@@ -283,6 +348,7 @@ void WebService::registerRoutes() {
 
     _server.on("/api/ble/phone_pair/reject", HTTP_POST, [this]() {
         sendJsonHeaders(_server);
+        if (!requireAuth()) return;
         Tracker.rejectIncomingPair();
         _server.send(200, "application/json", "{\"ok\":true,\"msg\":\"已忽略本次手机连接\"}");
     });
@@ -290,9 +356,10 @@ void WebService::registerRoutes() {
     // 8. 保存工作参数
     _server.on("/api/settings", HTTP_POST, [this]() {
         sendJsonHeaders(_server);
-        int lockVal = DEFAULT_LOCK_RSSI;
-        int unlockVal = DEFAULT_UNLOCK_RSSI;
-        uint32_t timeoutVal = DEFAULT_LEAVE_TIMEOUT_MS;
+        if (!requireAuth()) return;
+        int lockVal = g_lockRSSI;
+        int unlockVal = g_unlockRSSI;
+        uint32_t timeoutVal = g_leaveTimeoutMs;
         int osVal = (int)g_osMode;
 
         String unlockPwd = g_unlockPassword;
@@ -300,9 +367,9 @@ void WebService::registerRoutes() {
 
         if (_server.hasArg("lock_rssi")) {
             lockVal = _server.arg("lock_rssi").toInt();
-            unlockVal = _server.arg("unlock_rssi").toInt();
-            timeoutVal = _server.arg("timeout_ms").toInt();
-            osVal = _server.arg("os_mode").toInt();
+            if (_server.hasArg("unlock_rssi")) unlockVal = _server.arg("unlock_rssi").toInt();
+            if (_server.hasArg("timeout_ms"))  timeoutVal = _server.arg("timeout_ms").toInt();
+            if (_server.hasArg("os_mode"))     osVal = _server.arg("os_mode").toInt();
             if (_server.hasArg("clear_pwd") && _server.arg("clear_pwd") == "1") {
                 unlockPwd = "";
             } else if (_server.hasArg("unlock_pwd")) {
@@ -348,6 +415,18 @@ void WebService::registerRoutes() {
         }
 
         if (timeoutVal < 500 || timeoutVal > 30000) timeoutVal = DEFAULT_LEAVE_TIMEOUT_MS;
+        if (osVal < 0 || osVal > 2) osVal = (int)g_osMode;
+        if (unlockPwd.length() > 64) {
+            _server.send(400, "application/json", "{\"ok\":false,\"msg\":\"开屏密码长度不能超过 64 字节\"}");
+            return;
+        }
+        for (size_t i = 0; i < unlockPwd.length(); ++i) {
+            uint8_t ch = (uint8_t)unlockPwd[i];
+            if (ch < 0x20 || ch > 0x7E) {
+                _server.send(400, "application/json", "{\"ok\":false,\"msg\":\"开屏密码仅支持英文、数字及标准 ASCII 符号\"}");
+                return;
+            }
+        }
 
         if (lockVal >= -100 && lockVal <= -40 && unlockVal >= -100 && unlockVal <= -40) {
             saveRuntimeSettings(lockVal, unlockVal, timeoutVal, (OperatingSystem)osVal, unlockPwd, autoUnlock);
@@ -363,6 +442,7 @@ void WebService::registerRoutes() {
     // 9. 快速动作：立即锁屏
     _server.on("/api/action/lock", HTTP_POST, [this]() {
         sendJsonHeaders(_server);
+        if (!requireAuth()) return;
         Locker.lock(g_osMode);
         _server.send(200, "application/json", "{\"ok\":true,\"msg\":\"已发送物理锁屏快捷键！\"}");
     });
@@ -370,6 +450,7 @@ void WebService::registerRoutes() {
     // 10. 快速动作：唤醒屏幕
     _server.on("/api/action/wake", HTTP_POST, [this]() {
         sendJsonHeaders(_server);
+        if (!requireAuth()) return;
         Locker.wakeScreen();
         _server.send(200, "application/json", "{\"ok\":true,\"msg\":\"已发送屏幕唤醒击键！\"}");
     });
@@ -377,6 +458,7 @@ void WebService::registerRoutes() {
     // 10.1 快速动作：测试开屏解锁 (自动输入密码)
     _server.on("/api/action/unlock", HTTP_POST, [this]() {
         sendJsonHeaders(_server);
+        if (!requireAuth()) return;
         Serial.printf("[Web] 收到开屏解锁测试指令: 密码=%s\n", g_unlockPassword.length() > 0 ? "已设" : "无");
         Locker.unlock(g_osMode, g_unlockPassword);
         _server.send(200, "application/json", "{\"ok\":true,\"msg\":\"已执行开屏解锁测试！\"}");
@@ -385,8 +467,10 @@ void WebService::registerRoutes() {
     // 11. 快速动作：切换免打扰
     _server.on("/api/action/pause", HTTP_POST, [this]() {
         sendJsonHeaders(_server);
+        if (!requireAuth()) return;
         if (g_state == STATE_PAUSED) {
             g_state = STATE_PRESENT;
+            g_stateEnterMs = millis();
             _server.send(200, "application/json", "{\"ok\":true,\"msg\":\"已退出免打扰，恢复自动锁屏监护.\"}");
         } else {
             g_state = STATE_PAUSED;
@@ -398,6 +482,7 @@ void WebService::registerRoutes() {
     // 12. Wi-Fi 周边扫描 (优化射频共存与信道驻留)
     _server.on("/api/wifi/scan", HTTP_GET, [this]() {
         sendJsonHeaders(_server);
+        if (!requireAuth()) return;
 
         // 1. 临时暂停 BLE 扫描，释放 2.4GHz 射频资源给 Wi-Fi 全信道扫描
         Tracker.pauseScan();
@@ -450,7 +535,7 @@ void WebService::registerRoutes() {
         for (size_t i = 0; i < list.size(); ++i) {
             if (i > 0) json += ",";
             json += "{";
-            json += "\"ssid\":\"" + list[i].ssid + "\",";
+            json += "\"ssid\":\"" + jsonEscape(list[i].ssid) + "\",";
             json += "\"rssi\":" + String(list[i].rssi) + ",";
             json += "\"secure\":" + String(list[i].secure ? "true" : "false");
             json += "}";
@@ -462,8 +547,13 @@ void WebService::registerRoutes() {
     // 13. 保存路由器 Wi-Fi
     _server.on("/api/wifi/save", HTTP_POST, [this]() {
         sendJsonHeaders(_server);
+        if (!requireAuth()) return;
         String ssid = _server.arg("ssid");
         String pass = _server.arg("pass");
+        if (ssid.length() > 32 || pass.length() > 64) {
+            _server.send(400, "application/json", "{\"ok\":false,\"msg\":\"SSID(<=32字节)或密码(<=64字节)超出标准长度限制\"}");
+            return;
+        }
         if (ssid.length() > 0) {
             WiFiMgr.saveWiFiConfig(ssid, pass);
             _server.send(200, "application/json", "{\"ok\":true,\"msg\":\"Wi-Fi配置已保存，正在后台尝试连接...\"}");
@@ -472,19 +562,25 @@ void WebService::registerRoutes() {
         }
     });
 
-    // 14. 重置 Wi-Fi
+    // 14. 重置 Wi-Fi (先回包并刷出 TCP 缓冲，再断网切换至 AP，防止前端必报失败)
     _server.on("/api/wifi/reset", HTTP_POST, [this]() {
         sendJsonHeaders(_server);
-        WiFiMgr.resetWiFiConfig();
+        if (!requireAuth()) return;
         _server.send(200, "application/json", "{\"ok\":true,\"msg\":\"已恢复纯 AP 热点直连模式\"}");
+        if (_server.client()) _server.client().flush();
+        delay(80);
+        WiFiMgr.resetWiFiConfig();
     });
 
-    // 14.1 手动切换/唤醒 AP 热点
+    // 14.1 手动切换/唤醒 AP 热点 (关 AP 前先回包，避免通过 192.168.4.1 操作时丢失 HTTP 响应)
     _server.on("/api/wifi/ap/toggle", HTTP_POST, [this]() {
         sendJsonHeaders(_server);
+        if (!requireAuth()) return;
         if (WiFiMgr.isAPActive()) {
-            WiFiMgr.disableAP();
             _server.send(200, "application/json", "{\"ok\":true,\"msg\":\"已主动关闭板载 AP 热点以省电降温\"}");
+            if (_server.client()) _server.client().flush();
+            delay(80);
+            WiFiMgr.disableAP();
         } else {
             WiFiMgr.enableAP();
             _server.send(200, "application/json", "{\"ok\":true,\"msg\":\"已唤醒板载 AP 热点 (30秒内无连接将自动关闭节能)\"}");
@@ -494,6 +590,7 @@ void WebService::registerRoutes() {
     // 14.2 切换闲置自动关闭 Wi-Fi 射频模式 (连续 3 分钟无访问自动关闭 Wi-Fi)
     _server.on("/api/wifi/eco", HTTP_POST, [this]() {
         sendJsonHeaders(_server);
+        if (!requireAuth()) return;
         bool nextState = !WiFiMgr.isEcoSleepEnabled();
         if (_server.hasArg("enable")) {
             String v = _server.arg("enable");
@@ -510,7 +607,9 @@ void WebService::registerRoutes() {
     // 15. 系统软重启
     _server.on("/api/system/reboot", HTTP_POST, [this]() {
         sendJsonHeaders(_server);
+        if (!requireAuth()) return;
         _server.send(200, "application/json", "{\"ok\":true,\"msg\":\"系统正在重启...\"}");
+        if (_server.client()) _server.client().flush();
         delay(600);
         ESP.restart();
     });
@@ -525,30 +624,51 @@ void WebService::registerRoutes() {
     // ==========================================
     // 后台身份认证与密码管理接口
     // ==========================================
-    // 17. 登录校验与 Token 发放
+    // 17. 登录校验与 Token 发放 (带 5 次失败 30 秒防爆破退避)
     _server.on("/api/auth/login", HTTP_POST, [this]() {
         sendJsonHeaders(_server);
+        uint32_t now = millis();
+        if (s_loginLockUntilMs != 0 && ((int32_t)(now - s_loginLockUntilMs) < 0)) {
+            uint32_t remainSec = (uint32_t)(s_loginLockUntilMs - now) / 1000 + 1;
+            char errBuf[128];
+            snprintf(errBuf, sizeof(errBuf), "{\"ok\":false,\"msg\":\"失败次数过多，请 %lu 秒后再试\"}", (unsigned long)remainSec);
+            _server.send(429, "application/json", errBuf);
+            return;
+        }
+
         String user = _server.arg("user");
         String pass = _server.arg("pass");
         user.trim();
         pass.trim();
 
         if (user == _authUser && pass == _authPass) {
+            s_loginFailCount = 0;
+            s_loginLockUntilMs = 0;
             generateSessionToken();
             _server.sendHeader("Set-Cookie", "prox_token=" + _sessionToken + "; Path=/; HttpOnly; SameSite=Lax");
-            String json = "{\"ok\":true,\"msg\":\"登录成功！\",\"token\":\"" + _sessionToken + "\",\"user\":\"" + _authUser + "\"}";
+            String json = "{\"ok\":true,\"msg\":\"登录成功！\",\"token\":\"" + _sessionToken + "\",\"user\":\"" + jsonEscape(_authUser) + "\"}";
             _server.send(200, "application/json", json);
             Serial.printf("[Auth] 用户 [%s] 登录成功\n", user.c_str());
         } else {
-            _server.send(401, "application/json", "{\"ok\":false,\"msg\":\"账号或密码错误\"}");
-            Serial.printf("[Auth] 用户 [%s] 密码校验失败\n", user.c_str());
+            s_loginFailCount++;
+            if (s_loginFailCount >= 5) {
+                s_loginFailCount = 0;
+                s_loginLockUntilMs = now + 30000;
+                _server.send(429, "application/json", "{\"ok\":false,\"msg\":\"连续失败 5 次，已临时锁定登录 30 秒\"}");
+                Serial.println("[Auth] 连续登录失败 5 次，触发 30 秒防爆破锁定");
+            } else {
+                _server.send(401, "application/json", "{\"ok\":false,\"msg\":\"账号或密码错误\"}");
+                Serial.printf("[Auth] 用户 [%s] 密码校验失败 (%u/5)\n", user.c_str(), s_loginFailCount);
+            }
         }
     });
 
-    // 18. 登出
+    // 18. 登出 (仅在已通过鉴权时刷新全局 Token，杜绝未授权局域网主机发 POST 踢下管理员或打断 OTA)
     _server.on("/api/auth/logout", HTTP_POST, [this]() {
         sendJsonHeaders(_server);
-        generateSessionToken(); // 刷新 Token 使原有 Token 作废
+        if (checkAuth()) {
+            generateSessionToken(); // 刷新 Token 使原有 Token 作废
+        }
         _server.sendHeader("Set-Cookie", "prox_token=; Path=/; Max-Age=0");
         _server.send(200, "application/json", "{\"ok\":true,\"msg\":\"已退出登录\"}");
     });
@@ -573,8 +693,13 @@ void WebService::registerRoutes() {
             return;
         }
 
-        if (newPass.length() < 3) {
-            _server.send(400, "application/json", "{\"ok\":false,\"msg\":\"新密码至少需要3个字符\"}");
+        if (newPass.length() < 3 || newPass.length() > 32) {
+            _server.send(400, "application/json", "{\"ok\":false,\"msg\":\"新密码长度需为 3~32 个字符\"}");
+            return;
+        }
+
+        if (newUser.length() > 32) {
+            _server.send(400, "application/json", "{\"ok\":false,\"msg\":\"用户名长度不能超过 32 个字符\"}");
             return;
         }
 
@@ -594,7 +719,7 @@ void WebService::registerRoutes() {
         _server.sendHeader("Set-Cookie", "prox_token=" + _sessionToken + "; Path=/; HttpOnly; SameSite=Lax");
         
         Serial.printf("[Auth] 管理员凭证已更新: 用户名 [%s]\n", _authUser.c_str());
-        String json = "{\"ok\":true,\"msg\":\"管理员账号密码修改成功！\",\"token\":\"" + _sessionToken + "\",\"user\":\"" + _authUser + "\"}";
+        String json = "{\"ok\":true,\"msg\":\"管理员账号密码修改成功！\",\"token\":\"" + _sessionToken + "\",\"user\":\"" + jsonEscape(_authUser) + "\"}";
         _server.send(200, "application/json", json);
     });
 
@@ -662,7 +787,7 @@ void WebService::handleUpdate() {
     html += "  if(el.files&&el.files[0]){";
     html += "    var f=el.files[0];";
     html += "    var mb=(f.size/1048576).toFixed(2);";
-    html += "    document.getElementById('fn').innerHTML='已就绪: <b>'+f.name+'</b> ('+mb+' MB)';";
+    html += "    document.getElementById('fn').textContent='已就绪: '+f.name+' ('+mb+' MB)';";
     html += "    document.getElementById('btn').disabled=false;";
     html += "  }";
     html += "}";
@@ -731,7 +856,11 @@ void WebService::handleUpdate() {
 void WebService::handleUpdateDone() {
     _server.sendHeader("Connection", "close");
     sendJsonHeaders(_server);
-    bool success = !Update.hasError() && (s_otaErrorMsg.length() == 0);
+    if (!checkAuth()) {
+        _server.send(401, "text/plain; charset=utf-8", "未授权，请先登录后台！");
+        return;
+    }
+    bool success = s_otaFinishedOk && !Update.hasError() && (s_otaErrorMsg.length() == 0);
     String html = "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>";
     html += "<style>body{background:#0b0f19;color:#fff;font-family:-apple-system,BlinkMacSystemFont,sans-serif;text-align:center;padding:60px 20px;}";
     html += ".card{background:rgba(23,32,54,0.85);backdrop-filter:blur(16px);max-width:440px;margin:0 auto;padding:36px;border-radius:20px;border:1px solid rgba(255,255,255,0.1);}";
@@ -763,32 +892,50 @@ void WebService::handleUpdateUpload() {
     WiFiMgr.notifyActivity();
     if (!checkAuth()) {
         s_otaErrorMsg = "未授权上传，请先登录后台！";
+        s_otaFinishedOk = false;
         return;
     }
     HTTPUpload& upload = _server.upload();
     if (upload.status == UPLOAD_FILE_START) {
         s_otaErrorMsg = "";
         s_otaHeaderChecked = false;
+        s_otaFinishedOk = false;
+        s_otaHeaderLen = 0;
         // 关键点：暂停 BLE 扫描！释放 2.4GHz 射频资源给 Wi-Fi，防止共存机制导致网络丢包/卡死
         Tracker.pauseScan();
         Serial.printf("🚀 [OTA] 正在接收固件文件: %s，已暂停 BLE 扫描以确保 Wi-Fi 独享带宽\n", upload.filename.c_str());
         if (!Update.begin(UPDATE_SIZE_UNKNOWN)) {
+            s_otaErrorMsg = "OTA 分区初始化失败 (空间不足或分区表不兼容)";
             Update.printError(Serial);
         }
     } else if (upload.status == UPLOAD_FILE_WRITE) {
         if (s_otaErrorMsg.length() > 0) return; // 拦截后续写入
 
-        // 校验 Magic Byte (0xE9) 与 Chip ID (防呆防变砖)
-        if (!s_otaHeaderChecked && upload.currentSize >= 16) {
+        const uint8_t* writePtr = upload.buf;
+        size_t writeLen = upload.currentSize;
+
+        // 严格跨分片攒满前 16 字节固件头再做 Magic Byte (0xE9) 与 Chip ID (0x0009) 校验，避免 TCP 碎片误判或绕过
+        if (!s_otaHeaderChecked) {
+            size_t need = 16 - s_otaHeaderLen;
+            size_t take = (writeLen < need) ? writeLen : need;
+            memcpy(s_otaHeaderBuf + s_otaHeaderLen, writePtr, take);
+            s_otaHeaderLen += take;
+            writePtr += take;
+            writeLen -= take;
+
+            if (s_otaHeaderLen < 16) {
+                return; // 尚未攒满 16 字节文件头，暂缓写入 Flash
+            }
             s_otaHeaderChecked = true;
-            if (upload.buf[0] != 0xE9) {
+
+            if (s_otaHeaderBuf[0] != 0xE9) {
                 s_otaErrorMsg = "固件格式非法 (Magic Byte 非 0xE9)，该文件并非有效的 ESP 固件二进制文件！";
                 Serial.printf("🚨 [OTA] %s\n", s_otaErrorMsg.c_str());
                 Update.abort();
                 Tracker.resumeScan();
                 return;
             }
-            uint16_t chipId = (uint16_t)upload.buf[12] | ((uint16_t)upload.buf[13] << 8);
+            uint16_t chipId = (uint16_t)s_otaHeaderBuf[12] | ((uint16_t)s_otaHeaderBuf[13] << 8);
             // ESP32-S3 的 Chip ID 为 0x0009
             if (chipId != 0x0009) {
                 if (chipId == 0x0005) {
@@ -804,25 +951,47 @@ void WebService::handleUpdateUpload() {
                 return;
             }
             Serial.println("✓ [OTA] 固件头校验通过: 有效 ESP32-S3 架构二进制镜像 (Magic: 0xE9, Chip: 0x0009)");
+
+            // 头校验通过，先将暂存的 16 字节头部刷入 Flash
+            if (Update.write(s_otaHeaderBuf, 16) != 16) {
+                s_otaErrorMsg = "Flash 写入固件头失败";
+                Update.printError(Serial);
+                Update.abort();
+                Tracker.resumeScan();
+                return;
+            }
         }
 
-        if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
-            Update.printError(Serial);
+        if (writeLen > 0) {
+            if (Update.write((uint8_t*)writePtr, writeLen) != writeLen) {
+                s_otaErrorMsg = "Flash 写入固件数据失败";
+                Update.printError(Serial);
+                Update.abort();
+                Tracker.resumeScan();
+                return;
+            }
         }
         yield(); // 喂狗并调度底层任务
     } else if (upload.status == UPLOAD_FILE_END) {
-        if (s_otaErrorMsg.length() > 0) {
+        if (s_otaErrorMsg.length() > 0 || !s_otaHeaderChecked || upload.totalSize == 0) {
+            if (s_otaErrorMsg.length() == 0) {
+                s_otaErrorMsg = "固件文件为空或长度不足 16 字节，已拦截！";
+            }
             Update.abort();
             Tracker.resumeScan();
             return;
         }
         if (Update.end(true)) {
+            s_otaFinishedOk = true;
             Serial.printf("✓ [OTA] 固件写入完毕 (%u 字节)\n", upload.totalSize);
         } else {
+            s_otaErrorMsg = "固件校验和验证失败 (Update.end 失败)";
             Update.printError(Serial);
             Tracker.resumeScan();
         }
     } else if (upload.status == UPLOAD_FILE_ABORTED) {
+        s_otaFinishedOk = false;
+        s_otaErrorMsg = "客户端中止了固件上传";
         Update.abort();
         Tracker.resumeScan();
         Serial.println("🚨 [OTA] 客户端中止固件上传");

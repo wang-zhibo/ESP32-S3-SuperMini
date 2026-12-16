@@ -81,14 +81,19 @@ void WiFiManager::begin() {
 void WiFiManager::startConnectSTA() {
     _nextRetryMs = 0;
     _ecoSleeping = false;
+    // 确保 STA 接口与国家码 (1~13 信道) 已就绪，避免从 WIFI_OFF 退避恢复时 setSleep/setTxPower 静默失效
+    if ((WiFi.getMode() & WIFI_MODE_STA) == 0) {
+        WiFi.mode(_apActive ? WIFI_AP_STA : WIFI_STA);
+        applyCountryConfig();
+    }
     // 关键提速：连接建立期间禁用休眠，发射功率拉满，确保握手包与 ACK 100% 准时往返
     WiFi.setSleep(WIFI_PS_NONE);
     WiFi.setTxPower(WIFI_POWER_19_5dBm);
 
     if (_savedChannel >= 1 && _savedChannel <= 13 && _hasSavedBSSID) {
         _useFastConnect = true;
-        Serial.printf("[WiFi] 启用 Fast-Connect 极速直连: [%s] (定向信道 %d, BSSID %02X:%02X:%02X:%02X:%02X:%02X) ...\n",
-                      _ssid.c_str(), _savedChannel,
+        Serial.printf("[WiFi] 启用 Fast-Connect 极速直连: [%s] (定向信道 %ld, BSSID %02X:%02X:%02X:%02X:%02X:%02X) ...\n",
+                      _ssid.c_str(), (long)_savedChannel,
                       _savedBSSID[0], _savedBSSID[1], _savedBSSID[2],
                       _savedBSSID[3], _savedBSSID[4], _savedBSSID[5]);
         WiFi.begin(_ssid.c_str(), _pass.c_str(), _savedChannel, _savedBSSID);
@@ -130,8 +135,8 @@ void WiFiManager::loop() {
                         _hasSavedBSSID = true;
                         _prefs.putInt("sta_chan", _savedChannel);
                         _prefs.putBytes("sta_bssid", _savedBSSID, 6);
-                        Serial.printf("   • [Fast-Connect] 已缓存 Wi-Fi 信道 (%d) 与 BSSID (%02X:%02X:%02X:%02X:%02X:%02X)，下次开机免扫全频秒连!\n",
-                                      _savedChannel,
+                        Serial.printf("   • [Fast-Connect] 已缓存 Wi-Fi 信道 (%ld) 与 BSSID (%02X:%02X:%02X:%02X:%02X:%02X)，下次开机免扫全频秒连!\n",
+                                      (long)_savedChannel,
                                       _savedBSSID[0], _savedBSSID[1], _savedBSSID[2],
                                       _savedBSSID[3], _savedBSSID[4], _savedBSSID[5]);
                     }
@@ -145,7 +150,7 @@ void WiFiManager::loop() {
                 Serial.printf("\n🎉 [WiFi] 成功连接路由器 Wi-Fi: %s! (耗时: %lu ms%s)\n",
                               _ssid.c_str(), connDuration, _useFastConnect ? " [Fast-Connect 极速直连]" : "");
                 Serial.printf("   • 内网访问地址: http://%s\n", WiFi.localIP().toString().c_str());
-                Serial.printf("   • 信号强度: %d dBm (信道 %d)\n", WiFi.RSSI(), currentChan);
+                Serial.printf("   • 信号强度: %d dBm (信道 %ld)\n", WiFi.RSSI(), (long)currentChan);
                 if (_ecoSleepEnabled) {
                     Serial.println("   • ❄️ [闲置休眠] 已开启：连续 3 分钟无网页访问将自动关闭 Wi-Fi 射频降温 (短按 BOOT 键 0.6s 秒醒).");
                 }
@@ -153,7 +158,8 @@ void WiFiManager::loop() {
                     Serial.println("   • 提示: 路由器稳定连接 30 秒后将自动关闭 AP 热点以节省能耗与降温。\n");
                 }
 
-                // 启动独立尾号 mDNS 域名: 例如 http://proximitylock-70f8.local (避免同局域网多设备域名冲突)
+                // 启动独立尾号 mDNS 域名: 例如 http://proximitylock-70f8.local (先清理旧实例防重连重复注册)
+                MDNS.end();
                 if (MDNS.begin(_mdnsName.c_str())) {
                     MDNS.addService("http", "tcp", 80);
                     Serial.printf("   • mDNS 服务已上线: http://%s.local\n\n", _mdnsName.c_str());
@@ -180,7 +186,8 @@ void WiFiManager::loop() {
                     now = millis();          // 刷新时间戳，防止下方 AP 超时无符号减法下溢秒关
                 }
             }
-        } else if (!_ecoSleeping && !isConnected() && _ssid.length() > 0 && _nextRetryMs > 0 && now >= _nextRetryMs) {
+        } else if (!_ecoSleeping && !isConnected() && _ssid.length() > 0 && _nextRetryMs > 0 &&
+                   ((int32_t)(now - _nextRetryMs) >= 0) && !(_apActive && WiFi.softAPgetStationNum() > 0)) {
             _nextRetryMs = 0;
             Serial.printf("\n[WiFi] 退避休眠结束，重新尝试连接路由器 Wi-Fi: %s ...\n", _ssid.c_str());
             startConnectSTA();
@@ -193,7 +200,7 @@ void WiFiManager::loop() {
             bool shouldClose = false;
             String reason = "";
 
-            if (isConnected() && _staConnectedMs > 0 && now >= _staConnectedMs && (now - _staConnectedMs >= 30000)) {
+            if (isConnected() && _staConnectedMs > 0 && ((int32_t)(now - _staConnectedMs) >= 30000)) {
                 shouldClose = true;
                 reason = "路由器 Wi-Fi 已稳定连通满 30 秒";
             } else {
@@ -201,7 +208,7 @@ void WiFiManager::loop() {
                 if (clientCount == 0) {
                     if (_apNoClientStartMs == 0) {
                         _apNoClientStartMs = now;
-                    } else if (now >= _apNoClientStartMs && (now - _apNoClientStartMs >= 30000)) {
+                    } else if ((int32_t)(now - _apNoClientStartMs) >= 30000) {
                         shouldClose = true;
                         reason = "板载 AP 在过去 30 秒内无设备连接";
                     }
@@ -219,7 +226,7 @@ void WiFiManager::loop() {
 
         // 若开启了闲置自动关闭 Wi-Fi 模式，连续 3 分钟无网页访问则彻底关闭 Wi-Fi 射频 (WIFI_OFF)
         if (!_ecoSleeping && _ecoSleepEnabled && isConnected() && !_apActive &&
-            now >= _lastActivityMs && (now - _lastActivityMs >= WIFI_ECO_IDLE_TIMEOUT_MS)) {
+            ((int32_t)(now - _lastActivityMs) >= (int32_t)WIFI_ECO_IDLE_TIMEOUT_MS)) {
             enterEcoSleep("连续 3 分钟无网页访问");
         }
 
@@ -227,8 +234,14 @@ void WiFiManager::loop() {
             // 如果 Wi-Fi 连接中断，且 AP 处于关闭状态，自动重新唤醒 AP，防止用户失联
             if (_staWasConnected) {
                 _staWasConnected = false;
+                MDNS.end();
+                if (!_ecoSleepEnabled && _ssid.length() > 0 && _nextRetryMs == 0) {
+                    // 常驻模式下在 30s 应急 AP 窗口结束后自动尝试重连路由器，杜绝路由器闪断导致永久失联
+                    _nextRetryMs = now + 35000;
+                }
                 Serial.println("\n⚠️ [WiFi] 路由器 Wi-Fi 连通中断，正在重新唤醒 AP 热点以供排查恢复...");
                 enableAP();
+                now = millis();
             }
         }
     }
@@ -261,17 +274,19 @@ uint32_t WiFiManager::getAPShutdownRemainSec() const {
     uint32_t now = millis();
 
     if (isConnected() && _staConnectedMs > 0) {
-        uint32_t elapsed = now - _staConnectedMs;
+        int32_t elapsed = (int32_t)(now - _staConnectedMs);
+        if (elapsed < 0) elapsed = 0;
         if (elapsed >= 30000) return 0;
-        return (30000 - elapsed) / 1000;
+        return (uint32_t)(30000 - elapsed) / 1000;
     }
 
     if (WiFi.softAPgetStationNum() > 0) return 999; // 正在使用中
 
     if (_apNoClientStartMs == 0) return 30;
-    uint32_t elapsed = now - _apNoClientStartMs;
+    int32_t elapsed = (int32_t)(now - _apNoClientStartMs);
+    if (elapsed < 0) elapsed = 0;
     if (elapsed >= 30000) return 0;
-    return (30000 - elapsed) / 1000;
+    return (uint32_t)(30000 - elapsed) / 1000;
 }
 
 void WiFiManager::disableAP() {
@@ -344,9 +359,10 @@ void WiFiManager::saveWiFiConfig(const String& ssid, const String& pass) {
 
 uint32_t WiFiManager::getEcoSleepRemainSec() const {
     if (!_ecoSleepEnabled || _ecoSleeping || !isConnected() || _apActive) return 0;
-    uint32_t elapsed = millis() - _lastActivityMs;
-    if (elapsed >= WIFI_ECO_IDLE_TIMEOUT_MS) return 0;
-    return (WIFI_ECO_IDLE_TIMEOUT_MS - elapsed) / 1000;
+    int32_t elapsed = (int32_t)(millis() - _lastActivityMs);
+    if (elapsed < 0) elapsed = 0;
+    if (elapsed >= (int32_t)WIFI_ECO_IDLE_TIMEOUT_MS) return 0;
+    return (uint32_t)((int32_t)WIFI_ECO_IDLE_TIMEOUT_MS - elapsed) / 1000;
 }
 
 void WiFiManager::setEcoSleepEnabled(bool enable) {
@@ -407,8 +423,10 @@ void WiFiManager::resetWiFiConfig() {
     _hasSavedBSSID = false;
     memset(_savedBSSID, 0, sizeof(_savedBSSID));
     _nextRetryMs = 0;
-    WiFi.disconnect();
+    _staWasConnected = false;
     _connecting = false;
+    MDNS.end();
+    WiFi.disconnect();
     enableAP();
     Serial.println("[WiFi] 已重置路由器 Wi-Fi 凭证，恢复纯 AP 热点直连模式.");
 }

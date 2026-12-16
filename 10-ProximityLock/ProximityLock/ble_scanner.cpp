@@ -3,7 +3,9 @@
 #include <esp_mac.h>
 #include <algorithm>
 
-#if !defined(CONFIG_NIMBLE_ENABLED)
+#if defined(CONFIG_NIMBLE_ENABLED)
+#include <host/ble_store.h>
+#else
 #include <esp_gatts_api.h>
 #endif
 
@@ -92,7 +94,7 @@ class PhonePairServerCallbacks: public BLEServerCallbacks {
     // ESP32 Arduino Core 3.x (默认基于 NimBLE)
     void onConnect(BLEServer* pServer, ble_gap_conn_desc* desc) override {
         if (!desc) return;
-        BLEAddress peerAddr(desc->peer_ota_addr);
+        BLEAddress peerAddr(desc->peer_id_addr);
         Tracker.onIncomingPhoneConnection(String(peerAddr.toString().c_str()));
         Tracker.onCompanionConnected(desc->conn_handle, (const uint8_t*)desc->peer_id_addr.val);
     }
@@ -115,6 +117,9 @@ class PhonePairServerCallbacks: public BLEServerCallbacks {
 #if defined(CONFIG_NIMBLE_ENABLED)
     void onDisconnect(BLEServer* pServer, ble_gap_conn_desc* desc) override {
         Tracker.onCompanionDisconnected(0);
+    }
+    void onConnParamsUpdate(uint16_t conn_handle, uint16_t interval, uint16_t latency, uint16_t timeout, uint8_t status) override {
+        Tracker.onConnParamsUpdated(status, interval, latency, timeout);
     }
 #else
     void onDisconnect(BLEServer* pServer, esp_ble_gatts_cb_param_t* param) override {
@@ -139,6 +144,9 @@ BLETracker::BLETracker()
       _connId(0),
       _lastRssiReadMs(0),
       _connectedAtMs(0),
+      _dirtySaveMac(false),
+      _dirtySaveName(false),
+      _dirtySaveBonded(false),
       _pendingSecurityReq(false),
       _securityReqDelayMs(0),
       _pendingConnParamUpdate(false),
@@ -155,12 +163,89 @@ BLETracker::BLETracker()
       _phonePairTimeoutMs(0),
       _hasIncomingPair(false),
       _incomingPairMs(0),
-      _mutex(nullptr) {
+      _mutex(nullptr),
+      _stateMutex(nullptr) {
     memset(_connectedBda, 0, sizeof(_connectedBda));
-    _mutex = xSemaphoreCreateMutex();
+}
+
+String BLETracker::getBoundMAC() const {
+    String res;
+    if (_stateMutex && xSemaphoreTake(_stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        res = _boundMAC;
+        xSemaphoreGive(_stateMutex);
+    }
+    return res;
+}
+
+String BLETracker::getBoundName() const {
+    String res;
+    if (_stateMutex && xSemaphoreTake(_stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        res = _boundName;
+        xSemaphoreGive(_stateMutex);
+    }
+    return res;
+}
+
+String BLETracker::getIncomingPairMAC() const {
+    String res;
+    if (_stateMutex && xSemaphoreTake(_stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        res = _incomingPairMAC;
+        xSemaphoreGive(_stateMutex);
+    }
+    return res;
+}
+
+bool BLETracker::hasValidRssi() const {
+    bool ok = false;
+    if (_stateMutex && xSemaphoreTake(_stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        ok = _filter.isInitialized();
+        xSemaphoreGive(_stateMutex);
+    }
+    return ok;
+}
+
+float BLETracker::getFilteredRSSI() const {
+    float val = -999.0f;
+    if (_stateMutex && xSemaphoreTake(_stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        val = _filter.get();
+        xSemaphoreGive(_stateMutex);
+    }
+    return val;
+}
+
+void BLETracker::flushPendingPrefs() {
+    if (!_dirtySaveMac && !_dirtySaveName && !_dirtySaveBonded) return;
+    bool saveMac = _dirtySaveMac;
+    bool saveName = _dirtySaveName;
+    bool saveBonded = _dirtySaveBonded;
+    _dirtySaveMac = false;
+    _dirtySaveName = false;
+    _dirtySaveBonded = false;
+
+    String macCopy, nameCopy;
+    if ((saveMac || saveName) && _stateMutex && xSemaphoreTake(_stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        macCopy = _boundMAC;
+        nameCopy = _boundName;
+        xSemaphoreGive(_stateMutex);
+    }
+    if (saveMac && macCopy.length() == 17) {
+        _prefs.putString("target_mac", macCopy);
+    }
+    if (saveName && nameCopy.length() > 0) {
+        _prefs.putString("target_name", nameCopy);
+    }
+    if (saveBonded) {
+        _prefs.putBool("comp_bonded", true);
+    }
 }
 
 void BLETracker::begin() {
+    if (!_mutex) {
+        _mutex = xSemaphoreCreateMutex();
+    }
+    if (!_stateMutex) {
+        _stateMutex = xSemaphoreCreateMutex();
+    }
     _prefs.begin("prox_lock", false);
     _boundMAC = _prefs.getString("target_mac", "");
     _boundName = _prefs.getString("target_name", "");
@@ -342,14 +427,21 @@ void BLETracker::begin() {
 }
 
 void BLETracker::clearBond() {
+    _dirtySaveMac = false;
+    _dirtySaveName = false;
+    _dirtySaveBonded = false;
     _prefs.remove("target_mac");
     _prefs.remove("target_name");
     _prefs.remove("comp_bonded");
-    _boundMAC = "";
-    _boundName = "";
+    if (_stateMutex && xSemaphoreTake(_stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        _boundMAC = "";
+        _boundName = "";
+        _filter.reset();
+        xSemaphoreGive(_stateMutex);
+    }
     _hasBoundDevice = false;
     _hasBondedCompanion = false;
-    _filter.reset();
+    _lastSeenMs = 0;
     disconnectCompanion();
 #if defined(CONFIG_BLUEDROID_ENABLED)
     int dev_num = esp_ble_get_bond_device_num();
@@ -363,36 +455,64 @@ void BLETracker::clearBond() {
             free(dev_list);
         }
     }
+#elif defined(CONFIG_NIMBLE_ENABLED)
+    // 同步清理 NimBLE 持久化配对密钥库，避免换设备配对时残留陈旧 LTK/IRK
+    ble_store_clear();
 #endif
     if (_pServer) {
         _pServer->startAdvertising();
         _isAdvertising = true;
+    }
+    if (_pBLEScan) {
+        _pBLEScan->clearResults();
+        _pBLEScan->start(0, nullptr, false);
     }
     Serial.println("[BLE] 绑定的设备与伴侣长连接已全部清除解绑, 已重启广播等待新设备.");
 }
 
 void BLETracker::setBoundDevice(const String& mac, const String& name) {
     if (mac.length() == 17) {
-        _boundMAC = mac;
-        _boundMAC.toLowerCase();
-        _boundName = name;
-        _prefs.putString("target_mac", _boundMAC);
-        _prefs.putString("target_name", _boundName);
+        String lowerMac = mac;
+        lowerMac.toLowerCase();
+        String safeName = name;
+        safeName.trim();
+        if (safeName.length() > 64) {
+            size_t cut = 64;
+            while (cut > 0 && (((uint8_t)safeName[cut] & 0xC0) == 0x80)) {
+                cut--;
+            }
+            safeName = safeName.substring(0, cut);
+        }
+        if (_stateMutex && xSemaphoreTake(_stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+            _boundMAC = lowerMac;
+            _boundName = safeName;
+            _filter.reset();
+            xSemaphoreGive(_stateMutex);
+        }
+        _prefs.putString("target_mac", lowerMac);
+        _prefs.putString("target_name", safeName);
         _hasBoundDevice = true;
-        _filter.reset();
-        Serial.printf("[BLE] 绑定目标设备: %s (%s)\n", _boundMAC.c_str(), _boundName.c_str());
+        Serial.printf("[BLE] 绑定目标设备: %s (%s)\n", lowerMac.c_str(), safeName.c_str());
     } else {
         Serial.println("[BLE] 错误: MAC 地址格式不正确 (应为 xx:xx:xx:xx:xx:xx)");
     }
 }
 
 void BLETracker::startPairing(uint32_t timeoutMs) {
-    _pairingActive = true;
+    if (_stateMutex && xSemaphoreTake(_stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        _bestCandidateMAC = "";
+        _bestCandidateName = "";
+        xSemaphoreGive(_stateMutex);
+    }
+    _bestCandidateRSSI = -999;
     _pairingStartMs = millis();
     _pairingTimeoutMs = timeoutMs;
-    _bestCandidateMAC = "";
-    _bestCandidateName = "";
-    _bestCandidateRSSI = -999;
+    _pairingActive = true;
+    // 若此前因已绑定伴侣而停用了后台扫描，贴近配对期间必须临时拉起扫描以捕获近距信标
+    if (_pBLEScan) {
+        _pBLEScan->clearResults();
+        _pBLEScan->start(0, nullptr, false);
+    }
     Serial.printf("[BLE] 进入贴近配对模式 (限时 %lu 秒). 请将手机/手表/手环贴近板子...\n", timeoutMs / 1000);
 }
 
@@ -401,12 +521,23 @@ bool BLETracker::checkPairingFinished() {
 
     if (millis() - _pairingStartMs >= _pairingTimeoutMs) {
         _pairingActive = false;
-        if (_bestCandidateRSSI > -65 && _bestCandidateMAC.length() == 17) {
-            setBoundDevice(_bestCandidateMAC, _bestCandidateName);
+        String candMac, candName;
+        int candRssi = _bestCandidateRSSI;
+        if (_stateMutex && xSemaphoreTake(_stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+            candMac = _bestCandidateMAC;
+            candName = _bestCandidateName;
+            xSemaphoreGive(_stateMutex);
+        }
+        if (candRssi > -65 && candMac.length() == 17) {
+            setBoundDevice(candMac, candName);
             Serial.printf("[BLE] 配对成功! 捕获到最近目标: %s (%s, 最高 RSSI: %d dBm)\n",
-                          _bestCandidateMAC.c_str(), _bestCandidateName.c_str(), _bestCandidateRSSI);
+                          candMac.c_str(), candName.c_str(), candRssi);
             return true;
         } else {
+            // 配对超时未捕获到目标时，若已有伴侣连接或绑定，重新关闭扫描以恢复射频纯化
+            if (_pBLEScan && (_isCompanionConnected || _hasBondedCompanion)) {
+                _pBLEScan->stop();
+            }
             Serial.println("[BLE] 配对超时: 未在近距离 (<-65dBm) 检测到明显的主力设备.");
             return false;
         }
@@ -504,7 +635,8 @@ void BLETracker::onDeviceScanned(BLEAdvertisedDevice* device) {
     devMac.toLowerCase();
     int rssi = device->getRSSI();
 
-    bool isBoundTarget = (_hasBoundDevice && devMac.equalsIgnoreCase(_boundMAC));
+    String boundMac = _hasBoundDevice ? getBoundMAC() : "";
+    bool isBoundTarget = (_hasBoundDevice && boundMac.length() == 17 && devMac.equalsIgnoreCase(boundMac));
 
     // 性能优化：快速过滤丢弃超过 1 米的无关环境杂散设备 (不执行任何字符串解析与内存申请)
     if (!isBoundTarget && !_pairingActive && rssi < BLE_DISCOVERY_RSSI_THRESHOLD) {
@@ -532,12 +664,13 @@ void BLETracker::onDeviceScanned(BLEAdvertisedDevice* device) {
             }
             if (!found) {
                 if (_discoveredDevices.size() >= 25) {
-                    // 剔除超时时间最长的外设
-                    uint32_t oldestTime = 0xFFFFFFFF;
+                    // 剔除失联时间最长的外设（使用无符号差值，免疫 49.7 天 millis() 回绕）
+                    uint32_t maxAge = 0;
                     size_t oldestIdx = 0;
                     for (size_t i = 0; i < _discoveredDevices.size(); ++i) {
-                        if (_discoveredDevices[i].lastSeenMs < oldestTime) {
-                            oldestTime = _discoveredDevices[i].lastSeenMs;
+                        uint32_t age = now - _discoveredDevices[i].lastSeenMs;
+                        if (age >= maxAge) {
+                            maxAge = age;
                             oldestIdx = i;
                         }
                     }
@@ -558,33 +691,40 @@ void BLETracker::onDeviceScanned(BLEAdvertisedDevice* device) {
     if (_pairingActive) {
         if (rssi > _bestCandidateRSSI) {
             _bestCandidateRSSI = rssi;
-            _bestCandidateMAC = devMac;
-            _bestCandidateName = devName;
+            if (_stateMutex && xSemaphoreTake(_stateMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+                _bestCandidateMAC = devMac;
+                _bestCandidateName = devName;
+                xSemaphoreGive(_stateMutex);
+            }
             Serial.printf("[BLE-配对候选] %s (%s) | RSSI: %d dBm\n", devMac.c_str(), devName.c_str(), rssi);
         }
         return;
     }
 
     // 3. 追踪模式：匹配已绑定的 MAC
-    if (_hasBoundDevice && devMac.equalsIgnoreCase(_boundMAC)) {
+    if (isBoundTarget) {
         _lastSeenMs = now;
         _lastRawRssi = rssi;
-        _filter.update((float)rssi);
-        if (_boundName.length() == 0 && devName.length() > 0) {
-            _boundName = devName;
-            _prefs.putString("target_name", _boundName);
+        if (_stateMutex && xSemaphoreTake(_stateMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+            _filter.update((float)rssi, (float)g_unlockRSSI);
+            if (_boundName.length() == 0 && devName.length() > 0) {
+                _boundName = devName;
+                _dirtySaveName = true;
+            }
+            xSemaphoreGive(_stateMutex);
         }
     }
 }
 
 std::vector<DiscoveredDevice> BLETracker::getDiscoveredDevices() {
     uint32_t now = millis();
+    String boundMac = _hasBoundDevice ? getBoundMAC() : "";
     std::vector<DiscoveredDevice> copy;
     copy.reserve(25);
     if (_mutex && xSemaphoreTake(_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         // 只返回 1 米以内 (>= -68 dBm) 且在最近 20 秒内活跃的设备
         for (auto it = _discoveredDevices.begin(); it != _discoveredDevices.end(); ) {
-            bool isBound = (_hasBoundDevice && it->mac.equalsIgnoreCase(_boundMAC));
+            bool isBound = (_hasBoundDevice && boundMac.length() == 17 && it->mac.equalsIgnoreCase(boundMac));
             if (!isBound && (it->rssi < BLE_DISCOVERY_RSSI_THRESHOLD || now - it->lastSeenMs > 20000)) {
                 it = _discoveredDevices.erase(it);
             } else {
@@ -616,7 +756,8 @@ void BLETracker::pauseScan() {
 }
 
 void BLETracker::resumeScan() {
-    if (_pBLEScan) {
+    // 仅在未绑定且未连接伴侣时才恢复后台盲扫，杜绝扫描 Wi-Fi 或 OTA 失败后破坏射频纯化
+    if (_pBLEScan && !_isCompanionConnected && !_hasBondedCompanion) {
         _pBLEScan->clearResults();
         _pBLEScan->start(0, nullptr, false);
     }
@@ -627,7 +768,10 @@ void BLETracker::startPhonePairMode(uint32_t timeoutMs) {
     _phonePairStartMs = millis();
     _phonePairTimeoutMs = timeoutMs;
     _hasIncomingPair = false;
-    _incomingPairMAC = "";
+    if (_stateMutex && xSemaphoreTake(_stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        _incomingPairMAC = "";
+        xSemaphoreGive(_stateMutex);
+    }
     BLEDevice::startAdvertising();
     _isAdvertising = true;
     Serial.printf("[BLE] 开启手机主动连接配对广播 (名称: %s, 限时 %lu 秒)...\n", _bleName.c_str(), timeoutMs / 1000);
@@ -637,10 +781,11 @@ void BLETracker::stopPhonePairMode() {
     if (_phonePairModeActive) {
         _phonePairModeActive = false;
         _hasIncomingPair = false;
-        _incomingPairMAC = "";
-        BLEDevice::getAdvertising()->stop();
-        _isAdvertising = false;
-        Serial.println("[BLE] 手机连接配对广播已关闭.");
+        if (_stateMutex && xSemaphoreTake(_stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+            _incomingPairMAC = "";
+            xSemaphoreGive(_stateMutex);
+        }
+        Serial.println("[BLE] 手机连接配对确认窗口已关闭 (伴侣底层广播保持待命).");
     }
 }
 
@@ -653,25 +798,51 @@ uint32_t BLETracker::getPhonePairRemainSec() const {
 
 void BLETracker::onIncomingPhoneConnection(const String& mac) {
     if (!_phonePairModeActive) return;
+    String lowerMac = mac;
+    lowerMac.toLowerCase();
+    if (_stateMutex && xSemaphoreTake(_stateMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        _incomingPairMAC = lowerMac;
+        xSemaphoreGive(_stateMutex);
+    }
     _hasIncomingPair = true;
-    _incomingPairMAC = mac;
-    _incomingPairMAC.toLowerCase();
     _incomingPairMs = millis();
-    Serial.printf("\n🔔 [BLE] 收到手机主动连接请求! 物理 MAC: %s\n", _incomingPairMAC.c_str());
+    Serial.printf("\n🔔 [BLE] 收到手机主动连接请求! 物理 MAC: %s\n", lowerMac.c_str());
 }
 
 void BLETracker::confirmIncomingPair(const String& name) {
-    if (_incomingPairMAC.length() == 17) {
+    String mac = getIncomingPairMAC();
+    if (mac.length() == 17) {
         String finalName = name.length() > 0 ? name : "我的随身手机";
-        setBoundDevice(_incomingPairMAC, finalName);
-        Serial.printf("[BLE] 确认绑定手机: %s (%s)\n", _incomingPairMAC.c_str(), finalName.c_str());
+        finalName.trim();
+        if (finalName.length() > 64) {
+            size_t cut = 64;
+            while (cut > 0 && (((uint8_t)finalName[cut] & 0xC0) == 0x80)) {
+                cut--;
+            }
+            finalName = finalName.substring(0, cut);
+        }
+        if (_isCompanionConnected) {
+            // 伴侣已处于直连态时仅更新备注名并落盘，避免重置正在运行的 RSSI 滤波器或覆盖身份 MAC
+            if (_stateMutex && xSemaphoreTake(_stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+                _boundName = finalName;
+                xSemaphoreGive(_stateMutex);
+            }
+            _prefs.putString("target_name", finalName);
+            Serial.printf("[BLE] 确认直连伴侣备注名: %s (%s)\n", getBoundMAC().c_str(), finalName.c_str());
+        } else {
+            setBoundDevice(mac, finalName);
+            Serial.printf("[BLE] 确认绑定手机: %s (%s)\n", mac.c_str(), finalName.c_str());
+        }
     }
     stopPhonePairMode();
 }
 
 void BLETracker::rejectIncomingPair() {
     _hasIncomingPair = false;
-    _incomingPairMAC = "";
+    if (_stateMutex && xSemaphoreTake(_stateMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        _incomingPairMAC = "";
+        xSemaphoreGive(_stateMutex);
+    }
     Serial.println("[BLE] 已忽略/拒绝手机连接配对请求.");
 }
 
@@ -685,14 +856,17 @@ void BLETracker::onCompanionConnected(uint16_t connId, const uint8_t* remoteBda)
     char buf[18];
     snprintf(buf, sizeof(buf), "%02x:%02x:%02x:%02x:%02x:%02x",
              remoteBda[0], remoteBda[1], remoteBda[2], remoteBda[3], remoteBda[4], remoteBda[5]);
-    bool needSaveMac = (_boundMAC.length() != 17);
-    _boundMAC = String(buf);
-    if (needSaveMac) {
-        _prefs.putString("target_mac", _boundMAC);
-    }
-    if (_boundName.length() == 0 || _boundName == "未命名" || _boundName == "无") {
-        _boundName = "随身蓝牙伴侣 (直连保活)";
-        _prefs.putString("target_name", _boundName);
+    if (_stateMutex && xSemaphoreTake(_stateMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        bool needSaveMac = (_boundMAC.length() != 17);
+        _boundMAC = String(buf);
+        if (needSaveMac) {
+            _dirtySaveMac = true;
+        }
+        if (_boundName.length() == 0 || _boundName == "未命名" || _boundName == "无") {
+            _boundName = "随身蓝牙伴侣 (直连保活)";
+            _dirtySaveName = true;
+        }
+        xSemaphoreGive(_stateMutex);
     }
     _hasBoundDevice = true;
 
@@ -728,10 +902,10 @@ void BLETracker::onCompanionAuthComplete(bool success) {
     _pendingSecurityReq = false; // 主机或从机已完成安全握手，取消 800ms 加密兜底定时器
     if (!_isCompanionConnected) return;
     if (success) {
-        // 严格认证后落盘：仅当安全配对/加密真正通过后，才将 comp_bonded 持久化至 NVS（杜绝未认证闪断污染）
+        // 严格认证后异步落盘：避免在 Core 0 BLE 回调线程直接写 Flash
         if (!_hasBondedCompanion) {
             _hasBondedCompanion = true;
-            _prefs.putBool("comp_bonded", true);
+            _dirtySaveBonded = true;
         }
         // 加密与绑定握手真正完成后，等待 1.5 秒让 iOS 完成 0x2902 CCCD 订阅，再平滑协商连接参数
         _pendingConnParamUpdate = true;
@@ -769,7 +943,8 @@ void BLETracker::applyCompanionConnParams() {
     uint16_t maxInt  = (_connParamRetryCount == 0) ? 60 : 48;
     uint16_t latency = (_connParamRetryCount == 0) ? 2  : 1;
     uint16_t timeout = 500; // 5000ms
-    _connParamRetryCount++;
+    uint8_t nextRetry = _connParamRetryCount + 1;
+    _connParamRetryCount = nextRetry;
 
 #if defined(CONFIG_NIMBLE_ENABLED)
     ble_gap_upd_params connParams;
@@ -803,7 +978,10 @@ void BLETracker::onCompanionDisconnected(uint16_t reason) {
     _pendingSecurityReq = false;
     _pendingConnParamUpdate = false;
     _connParamRetryCount = 0;
-    _filter.reset(); // 断连立即清空历史弱信号包袱，确保下次重连第一帧直接对齐
+    if (_stateMutex && xSemaphoreTake(_stateMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        _filter.reset(); // 断连立即清空历史弱信号包袱，确保下次重连第一帧直接对齐
+        xSemaphoreGive(_stateMutex);
+    }
 
     const char* reasonDesc = "未知原因";
     if (reason == 0x08)      reasonDesc = "信号超距超时 (0x08 Supervision Timeout)";
@@ -846,9 +1024,12 @@ void BLETracker::onConnectionRssiRead(int rssi) {
     // 物理层底噪过滤：ESP32-S3 BLE 1M PHY 接收灵敏度极限为 -97 dBm。
     // 当启用苹果低功耗 Slave Latency 时，若恰在潜伏轮空时间槽读取寄存器会返回约 -114 dBm 的射频底噪，
     // 严格剔除 < -98 dBm 的无效轮空底噪，防止在座状态下信号曲线发生假性下拉抖动。
-    if (rssi >= -98 && rssi < 0) {
+    if (rssi >= -98 && rssi <= 20) {
         _lastRawRssi = rssi;
-        _filter.update((float)rssi);
+        if (_stateMutex && xSemaphoreTake(_stateMutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+            _filter.update((float)rssi, (float)g_unlockRSSI);
+            xSemaphoreGive(_stateMutex);
+        }
         _lastSeenMs = millis();
     }
 }
@@ -877,6 +1058,9 @@ void BLETracker::disconnectCompanion() {
 void BLETracker::loop() {
     uint32_t now = millis();
 
+    // 0. 在 Core 1 主循环安全执行延迟 NVS 落盘，彻底杜绝 BLE 协议栈回调阻塞 Flash
+    flushPendingPrefs();
+
     // 1. 如果处于伴侣直连保活状态：
     //    a) 刚重连前 8 秒、或处于离开确认期 (STATE_LEAVING)、或锁屏状态下检测到近场信号回升时，采用 250ms (4Hz) 敏捷高刷采样
     //    b) 稳定在座或远距离静止时平滑切回 1000ms (1Hz) 恒温低功耗巡检
@@ -893,8 +1077,8 @@ void BLETracker::loop() {
             readConnectionRssi();
         }
 
-        // 800ms 从机加密恢复兜底（若 iPhone 主机端已在 800ms 内主动完成 LL_ENC_REQ 则已自动取消）
-        if (_pendingSecurityReq && (now >= _securityReqDelayMs)) {
+        // 800ms 从机加密恢复兜底（采用有符号差值免疫 49.7 天 millis() 回绕）
+        if (_pendingSecurityReq && ((int32_t)(now - _securityReqDelayMs) >= 0)) {
             _pendingSecurityReq = false;
 #if defined(CONFIG_BLUEDROID_ENABLED)
             esp_ble_set_encryption(_connectedBda, ESP_BLE_SEC_ENCRYPT);
@@ -904,8 +1088,8 @@ void BLETracker::loop() {
             Serial.println("   • [安全兜底] 800ms 观察窗已满，从机主动发起 SMP 安全加密恢复请求...");
         }
 
-        // 苹果健康时序：待加密握手与 CCCD 订阅完成后平滑协商参数（支持失败自动二级重试）
-        if (_pendingConnParamUpdate && (now >= _connParamUpdateDelayMs)) {
+        // 苹果健康时序：待加密握手与 CCCD 订阅完成后平滑协商参数（采用有符号差值免疫 49.7 天回绕）
+        if (_pendingConnParamUpdate && ((int32_t)(now - _connParamUpdateDelayMs) >= 0)) {
             _pendingConnParamUpdate = false;
             applyCompanionConnParams();
         }

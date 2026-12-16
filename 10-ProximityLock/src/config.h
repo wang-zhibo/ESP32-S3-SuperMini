@@ -55,6 +55,7 @@ extern ProximityState   g_state;
 extern int              g_lockRSSI;
 extern int              g_unlockRSSI;
 extern uint32_t         g_leaveTimeoutMs;
+extern uint32_t         g_stateEnterMs;
 extern uint32_t         g_pauseStartMs;
 extern String           g_unlockPassword;
 extern bool             g_autoUnlockEnabled;

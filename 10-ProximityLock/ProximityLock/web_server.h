@@ -22,6 +22,7 @@ private:
 
     void loadCredentials();
     bool checkAuth();
+    bool requireAuth();
     void generateSessionToken();
 
     void registerRoutes();
